@@ -1,0 +1,17 @@
+{
+  "description": "Keeps the Awaytap install on this Mac (~/.awaytap/app) at the plugin's version. Returns at once and prints nothing; the copy runs in the background.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" update --from \"${CLAUDE_PLUGIN_ROOT}\" --background",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

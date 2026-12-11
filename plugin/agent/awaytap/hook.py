@@ -1,0 +1,108 @@
+"""`awaytap hook` : appelé par Claude Code à chaque hook, transmet l'événement au lanceur.
+
+Règles :
+- ne bloque jamais Claude (délai court, sort toujours avec le code 0) ;
+- n'écrit rien sur la sortie standard (pour PermissionRequest, une sortie
+  vide = « pas de décision », la boîte de dialogue normale s'affiche) ;
+- ne transmet qu'un résumé : jamais le prompt, ni la réponse de Claude, ni le
+  résultat des outils.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+
+from .registry import socket_path
+from .state import HOOK_WAIT_MAX_S, hook_output, summarize_tool
+
+HOOKS_FOR_CLAUDE = [
+    "SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest",
+    "PostToolUse", "Notification", "Stop", "SessionEnd",
+]
+
+
+def claude_settings(hook_command: str) -> dict:
+    """Bloc `hooks` passé à `claude --settings` pour cette session uniquement."""
+    def hooks(timeout, matcher=False):
+        h = {"hooks": [{"type": "command", "command": hook_command, "timeout": timeout}]}
+        return [dict(h, matcher="*") if matcher else h]
+
+    out = {}
+    for name in HOOKS_FOR_CLAUDE:
+        if name == "PermissionRequest":
+            out[name] = hooks(HOOK_WAIT_MAX_S + 10, matcher=True)  # peut attendre le bracelet
+        else:
+            out[name] = hooks(5, matcher="Tool" in name)
+    return {"hooks": out}
+
+
+HOOKS_FOR_CODEX = [
+    "SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest",
+    "PostToolUse", "Stop", "Interrupt", "SessionEnd",
+]
+
+
+def codex_overrides(hook_command: str) -> list:
+    """Arguments `-c hooks.<Événement>=[…]` pour `codex`, pour cette session seulement.
+
+    Codex reprend le format des hooks de Claude Code (mêmes événements, mêmes champs
+    sur stdin, même sortie pour PermissionRequest) — vérifié sur la v0.172. Le
+    chemin de la commande est passé en chaîne TOML littérale ('…', sans échappement).
+    """
+    if "'" in hook_command:
+        raise ValueError("incompatible hook path (apostrophe)")
+    args = []
+    for name in HOOKS_FOR_CODEX:
+        timeout = HOOK_WAIT_MAX_S + 10 if name == "PermissionRequest" else 5
+        matcher = 'matcher="*", ' if "Tool" in name or name == "PermissionRequest" else ""
+        args += ["-c", f"hooks.{name}=[{{{matcher}hooks=[{{type=\"command\", "
+                       f"command='{hook_command}', timeout={timeout}}}]}}]"]
+    return args
+
+
+def to_event(payload: dict) -> dict:
+    name = payload.get("hook_event_name", "")
+    event = {"type": "event", "event": name}
+    if payload.get("session_id"):
+        event["claude_session_id"] = payload["session_id"]
+    if payload.get("transcript_path"):
+        event["transcript_path"] = payload["transcript_path"]
+    if name == "PermissionRequest":
+        event["summary"] = summarize_tool(payload.get("tool_name", "?"), payload.get("tool_input"))
+        event["wait"] = True  # le lanceur peut garder la connexion ouverte jusqu'à la décision
+    return event
+
+
+def main() -> int:
+    session = os.environ.get("AWAYTAP_SESSION")
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return 0
+    if not session:
+        return 0
+    event = to_event(payload)
+    reply = b""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1)
+            s.connect(str(socket_path(session)))
+            s.sendall(json.dumps(event).encode() + b"\n")
+            if event.get("wait"):
+                s.settimeout(HOOK_WAIT_MAX_S)  # attend la décision du bracelet
+            while not reply.endswith(b"\n"):
+                chunk = s.recv(1024)
+                if not chunk:
+                    break
+                reply += chunk
+    except OSError:
+        pass  # Awaytap indisponible ou délai dépassé : Claude continue normalement
+    if event.get("wait"):
+        try:
+            decision = json.loads(reply or b"{}").get("decision")
+        except ValueError:
+            decision = None
+        sys.stdout.write(hook_output(decision))  # vide = la boîte normale s'affiche
+    return 0

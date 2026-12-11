@@ -1,0 +1,10 @@
+{
+  "name": "awaytap",
+  "displayName": "Awaytap",
+  "version": "0.4.6",
+  "description": "Approve, deny or stop Claude Code from your Apple Watch or iPhone. Keeps the Awaytap install on your Mac up to date.",
+  "author": { "name": "Awaytap", "url": "https://awaytap.com" },
+  "homepage": "https://awaytap.com",
+  "keywords": ["apple-watch", "approvals", "remote", "mac"],
+  "network": { "hosts": ["awaytap.com", "mprdmqdnrmbkzvhithuw.supabase.co"] }
+}

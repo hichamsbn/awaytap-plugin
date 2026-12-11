@@ -1,0 +1,11 @@
+{
+  "name": "awaytap",
+  "owner": { "name": "Awaytap", "url": "https://awaytap.com" },
+  "plugins": [
+    {
+      "name": "awaytap",
+      "source": "./plugin",
+      "description": "Approve, deny or stop Claude Code from your Apple Watch or iPhone. Keeps the Awaytap install on your Mac up to date."
+    }
+  ]
+}

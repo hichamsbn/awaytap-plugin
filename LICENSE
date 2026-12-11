@@ -1,0 +1,33 @@
+Awaytap Software License
+
+Copyright (c) 2026 Awaytap. All rights reserved.
+
+This repository contains the Awaytap plugin for Claude Code and the Awaytap Mac
+agent it carries (the "Software"). The source is published so that you can read
+and review what runs on your computer. It is not open source.
+
+1. Permission to use. You may install and run the Software, unmodified, on
+   computers you own or control, for your own use with the Awaytap service.
+
+2. Permission to review. You may read, inspect and audit the source code, and
+   report security issues as described at
+   https://awaytap.com/.well-known/security.txt.
+
+3. Restrictions. Except as allowed above, you may not copy, modify, merge,
+   publish, distribute, sublicense or sell the Software or any part of it, or
+   use it to build a competing product or service, without prior written
+   permission from Awaytap.
+
+4. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+   EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
+   OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+   ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
+
+5. Termination. This permission ends automatically if you break these terms.
+   You must then stop using the Software and delete your copies.
+
+The Awaytap service itself (accounts, relay, dashboard) is covered by the terms
+and privacy policy published at https://awaytap.com.

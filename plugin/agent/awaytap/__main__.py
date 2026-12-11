@@ -1,0 +1,737 @@
+"""Awaytap command line.
+
+Start a session:
+  awaytap claude [args…]       start Claude Code through Awaytap (with state tracking)
+  awaytap codex [args…]        start Codex through Awaytap
+  awaytap run -- CMD [args…]   start any tool through Awaytap
+
+Control the current session (what the wristband does):
+  awaytap send "text"          type the text and press Enter
+  awaytap approve              approve the permission the agent asked for
+  awaytap deny                 deny the requested permission
+  awaytap stop                 interrupt the agent
+
+Look:
+  awaytap ls                   live sessions and their state
+  awaytap status [--json]      detailed state of the current session
+  awaytap history [--json]     history: projects, active time, favourite models
+  awaytap app                  open the local Awaytap app (http://127.0.0.1:47800)
+  awaytap watch [--off]        Apple Watch: background bridge, at login
+  awaytap watch --shortcuts    Apple Watch shortcuts that work anywhere: prints their key
+  awaytap remote               local network bridge for the Watch / Shortcuts (key required)
+  awaytap messages enable      iMessage (prototype): text your session from the Messages app
+  awaytap messages run         keep the iMessage bridge running (also: status, test, disable)
+
+Account (optional, metadata only):
+  awaytap link                 connect this Mac to your account (opens the dashboard, one click)
+  awaytap sync [--watch]       send history and live state
+  awaytap unlink               delete the local key
+  awaytap privacy              private projects: exclude from sync or hide names
+  awaytap doctor               check the installation
+  awaytap uninstall            remove Awaytap from this Mac (--dry-run to see first)
+
+Internal:
+  awaytap transcribe F.wav     local transcription (Whisper), JSON output
+  awaytap hook                 called by Claude Code / Codex hooks
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from . import history, hook, inject, launcher, registry, transcribe
+
+STATE_LABELS = {
+    "starting": "starting",
+    "idle": "waiting for your prompt",
+    "working": "working",
+    "permission": "WAITING FOR YOUR APPROVAL",
+    "ended": "ended",
+}
+
+
+def _version_key(path: str):
+    # …/claude-code/2.1.330/<hash>/claude.app/… → (2, 1, 330)
+    part = path.split("/claude-code/")[1].split("/")[0]
+    return tuple(int(x) if x.isdigit() else 0 for x in part.split("."))
+
+
+def find_claude() -> str:
+    """CLI `claude` du PATH, sinon la copie fournie avec Claude Desktop."""
+    override = os.environ.get("AWAYTAP_CLAUDE_BIN")
+    if override:
+        return override
+    on_path = shutil.which("claude")
+    if on_path:
+        return on_path
+    pattern = os.path.expanduser(
+        "~/Library/Application Support/Claude/claude-code/*/*/claude.app/Contents/MacOS/claude"
+    )
+    bundled = sorted(glob.glob(pattern), key=_version_key)
+    if bundled:
+        return bundled[-1]
+    sys.exit("awaytap: Claude Code not found. Install it or set AWAYTAP_CLAUDE_BIN.")
+
+
+def claude_argv(user_args) -> list:
+    """`claude` + hooks Awaytap pour cette session seulement (--settings, rien de global)."""
+    hook_cmd = f'"{sys.executable}" -m awaytap hook'
+    settings = json.dumps(hook.claude_settings(hook_cmd))
+    return [find_claude(), "--settings", settings, *user_args]
+
+
+def find_codex() -> str:
+    found = os.environ.get("AWAYTAP_CODEX_BIN") or shutil.which("codex")
+    if not found:
+        sys.exit("awaytap: Codex not found. Install it: brew install --cask codex")
+    return found
+
+
+def codex_argv(user_args) -> list:
+    """`codex` + hooks Awaytap pour cette session seulement (-c, rien de global)."""
+    hook_cmd = f'"{sys.executable}" -m awaytap hook'
+    return [find_codex(), *hook.codex_overrides(hook_cmd), *user_args]
+
+
+def _describe(m: dict) -> str:
+    if registry.is_outdated(m):
+        return "old version: restart it"
+    label = STATE_LABELS.get(m.get("state"), m.get("state") or "?")
+    if m.get("state") == "permission" and m.get("pending"):
+        label += f" → {m['pending']}"
+    return label
+
+
+def cmd_ls() -> int:
+    live = registry.list_live()
+    if not live:
+        print("No Awaytap session running.")
+        return 0
+    for i, m in enumerate(live):
+        mark = "*" if i == 0 else " "
+        ago = int(time.time() - m.get("last_active", 0))
+        print(f"{mark} {m['id']}  {m['tool']:<7} {_describe(m):<24} {m['cwd']}  (active {ago}s ago)")
+    print("\n* = current session (default target of send / approve / deny / stop)")
+    return 0
+
+
+def _fail(e: Exception) -> int:
+    print(f"awaytap: {e}", file=sys.stderr)
+    return 1
+
+
+def cmd_send(text: str, session, submit: bool) -> int:
+    try:
+        r = inject.send(text, session_id=session, submit=submit)
+    except inject.InjectError as e:
+        return _fail(e)
+    print(f"Sent to {r['session']}: {r['text']}")
+    return 0
+
+
+def cmd_action(name: str, session) -> int:
+    try:
+        r = inject.action(name, session_id=session)
+    except inject.InjectError as e:
+        return _fail(e)
+    target = f" ({r['target']})" if r.get("target") else ""
+    via = {"hook": "through the agent's hook", "keys": "through keystrokes"}.get(r.get("via"), "")
+    print(f"{name} → {r['session']}{target} {via}".rstrip())
+    return 0
+
+
+def cmd_status(session, as_json: bool) -> int:
+    try:
+        r = inject.status(session_id=session)
+    except inject.InjectError as e:
+        return _fail(e)
+    if as_json:
+        print(json.dumps(r, ensure_ascii=False))
+    else:
+        print(f"{r['id']}  {r['tool']}  {_describe(r)}\n  folder: {r['cwd']}")
+        if r.get("claude_session_id"):
+            print(f"  Claude session: {r['claude_session_id']}")
+    return 0
+
+
+def _hours(seconds: float) -> str:
+    h, m = divmod(int(seconds) // 60, 60)
+    return f"{h} h {m:02d}" if h else f"{m} min"
+
+
+def cmd_history(as_json: bool, limit: int) -> int:
+    sessions = history.load_sessions()
+    summary = history.summarize(sessions)
+    if as_json:
+        print(json.dumps({"summary": summary, "sessions": sessions[:limit]}, ensure_ascii=False))
+        return 0
+    print(f"{summary['sessions']} sessions · {_hours(summary['active_s'])} active · "
+          f"{summary['prompts']} prompts · current project: {summary['current_project']}\n")
+    print("Favourite models:")
+    total = sum(m["messages"] for m in summary["favorite_models"]) or 1
+    for m in summary["favorite_models"][:5]:
+        print(f"  {m['model']:<22} {100 * m['messages'] / total:5.1f} %")
+    print("\nProjects (active time):")
+    for p in summary["projects"][:10]:
+        day = time.strftime("%d/%m", time.localtime(p["last_at"]))
+        print(f"  {p['project'][:30]:<30} {_hours(p['active_s']):>9}  {p['sessions']} session(s)  last: {day}")
+    print("\nRecent sessions:")
+    for s in sessions[:limit]:
+        when = time.strftime("%d/%m %H:%M", time.localtime(s["started_at"]))
+        top = max(s["models"], key=s["models"].get) if s["models"] else "-"
+        print(f"  {when}  {s['project'][:24]:<24} {_hours(s['active_s']):>9}  {s['prompts']:>4} prompts  {top}")
+    return 0
+
+
+def _open_browser(url: str) -> bool:
+    """Open the page in the default browser (macOS `open`). False over SSH or without a display."""
+    import subprocess
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("AWAYTAP_NO_BROWSER") or not shutil.which("open"):
+        return False
+    try:
+        return subprocess.run(["open", url], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def cmd_cloud(args) -> int:
+    from . import cloud
+    if args.command == "unlink":
+        print("This Mac is no longer connected (local key deleted)." if cloud.unlink() else "This Mac wasn't connected.")
+        print("To remove it from your account too: dashboard › Devices.")
+        return 0
+    if args.command == "link":
+        if cloud.load_credentials():
+            print("This Mac is already connected. Run `awaytap unlink` to start over.")
+            return 0
+
+        def show(code: str, ttl: float) -> None:
+            url = cloud.pair_url(code)
+            opened = not args.no_browser and _open_browser(url)
+            print(f"\n  Pairing code: {code}   (valid for {int(ttl // 60)} min)\n")
+            if opened:
+                print("  Your browser is open on the dashboard: sign in if asked, then click Connect.")
+            else:
+                print(f"  Open {url}")
+                print("  and click Connect (or type the code in Dashboard › Macs).")
+            print("  Only metadata is sent: project, durations, models, tokens.\n")
+            print("  Waiting for confirmation…", flush=True)
+
+        try:
+            creds = cloud.link(show)
+        except cloud.CloudError as e:
+            return _fail(e)
+        print(f"✓ \"{creds['device_name']}\" is connected to your account. First sync…")
+        if cloud.install_sync_agent():
+            print("  Sync now runs in the background and starts with your Mac, even when the menu bar app is closed.")
+        args.watch = False
+    try:
+        if args.command == "sync" and args.watch:
+            cloud.watch()  # attend tout seul que ce Mac soit relié
+            return 0
+        creds = cloud.load_credentials()
+        if not creds:
+            print("This Mac isn't connected to an account: run `awaytap link`.")
+            return 1
+        n = cloud.sync_once(creds, full=True)
+        print(f"✓ {n} session(s) synced.")
+        return 0
+    except cloud.CloudError as e:
+        return _fail(e)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_privacy(args) -> int:
+    """Projets privés : exclure de la synchro, ou masquer les noms."""
+    from . import cloud
+    s = cloud.load_privacy()
+    action, value = args.action, (args.value or "").strip()
+    if action in ("exclude", "include") and not value:
+        print(f"usage: awaytap privacy {action} PATTERN   (e.g. 'client-*' or 'my-project')")
+        return 1
+    if action == "exclude":
+        s["exclude"] = s["exclude"] + [value]
+        cloud.save_privacy(s)
+        print(f"✓ Projects matching '{value}' will never be sent again; any already sent are erased from your account at the next sync.")
+    elif action == "include":
+        if value not in s["exclude"]:
+            print(f"'{value}' isn't in the list.")
+            return 1
+        s["exclude"] = [p for p in s["exclude"] if p != value]
+        cloud.save_privacy(s)
+        print(f"✓ '{value}' will be synced again.")
+    elif action == "mask":
+        on = value.lower() not in ("off", "non", "0", "false")
+        s["mask_names"] = on
+        cloud.save_privacy(s)
+        print("✓ Project names are hidden (alias 'project-xxxxxx')." if on else "✓ Real project names are sent again.")
+    s = cloud.load_privacy()
+    print("\nProjects excluded from sync:", ", ".join(s["exclude"]) if s["exclude"] else "none")
+    print("Names hidden:", "yes" if s["mask_names"] else "no")
+    live = [os.path.basename((m.get("cwd") or "").rstrip("/")) for m in registry.list_live()]
+    hidden = [p for p in live if cloud.is_excluded(p, s)]
+    if hidden:
+        print("Open sessions not synced:", ", ".join(hidden))
+    return 0
+
+
+def cmd_transcribe(wav: str, lang) -> int:
+    try:
+        text = transcribe.transcribe(wav, lang)
+    except transcribe.TranscribeError as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        return 1
+    print(json.dumps({"ok": True, "text": text}, ensure_ascii=False))
+    return 0
+
+
+WATCH_LABEL = "com.awaytap.remote"
+
+
+def cmd_watch(off: bool, port: int = 7779, quiet: bool = False, allow_prompt: bool = False) -> int:
+    """Apple Watch : lance `awaytap remote` en arrière-plan (LaunchAgent), au démarrage du Mac."""
+    import socket
+    import subprocess
+    from pathlib import Path
+    from . import remote
+    plist = Path.home() / "Library" / "LaunchAgents" / f"{WATCH_LABEL}.plist"
+    uid = str(os.getuid())
+    if plist.exists() or off:
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist)], capture_output=True)
+    if off:
+        plist.unlink(missing_ok=True)
+        print("Apple Watch turned off: this Mac no longer listens on the local network.")
+        return 0
+    # The installed copy, so the service survives a Claude Code plugin update (the plugin's own
+    # copy lives in a folder named after its version).
+    bin_path = registry.awaytap_home() / "app" / "bin" / "awaytap"
+    if not bin_path.exists():
+        bin_path = Path(__file__).resolve().parents[2] / "bin" / "awaytap"
+    log = registry.awaytap_home() / "remote.log"
+    registry.awaytap_home().mkdir(mode=0o700, parents=True, exist_ok=True)
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{WATCH_LABEL}</string>
+  <key>ProgramArguments</key><array><string>{bin_path}</string><string>remote</string><string>--port</string><string>{port}</string>{'<string>--allow-prompt</string>' if allow_prompt else ''}</array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict></plist>
+""")
+    r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], capture_output=True, text=True)
+    if r.returncode != 0:
+        return _fail(RuntimeError(f"launchctl : {r.stderr.strip() or r.returncode}"))
+    if quiet:
+        return 0
+    name = socket.gethostname().split(".")[0]
+    print("Apple Watch is on. The bridge runs in the background and restarts with your Mac.")
+    print("  Best: run `awaytap watch --shortcuts` to add Approve, Deny and Status. They work anywhere and are encrypted.")
+    print("  The same-Wi-Fi bridge below is not encrypted: use it on your home network only, not on cafe or office Wi-Fi.")
+    print("  It never sends the command, only the tool name" + (", and accepts typed text." if allow_prompt else ", and doesn't accept typed text."))
+    print("  On the same Wi-Fi only, enter:")
+    print(f"  Mac: {name}.local")
+    print(f"  Key: {remote.load_key()}")
+    print("  Enter both once on your Apple Watch (or in each shortcut).")
+    print("  Run `awaytap watch --off` to stop it.")
+    return 0
+
+
+def cmd_watch_pair(code: str, port: int = 7779) -> int:
+    """Relie la Watch qui affiche CODE au compte de ce Mac, puis lance le pont en arrière-plan."""
+    from . import cloud, relay
+    if not cloud.load_credentials():
+        print("First, connect this Mac to your Awaytap account (one click in the browser).")
+        ns = argparse.Namespace(command="link", no_browser=False, watch=False)
+        if cmd_cloud(ns) != 0:
+            return 1
+    try:
+        dev = relay.claim_watch(code)
+    except cloud.CloudError as e:
+        return _fail(e)
+    print(f"✓ {dev.get('device_name') or 'Your Watch'} is connected to this Mac's account.")
+    print("  It works anywhere: same Wi-Fi, another Wi-Fi or 4G. Dictation is end-to-end encrypted.")
+    cmd_watch(False, port, quiet=True)
+    print("  The bridge runs in the background and starts with your Mac (`awaytap watch --off` to stop).")
+    return 0
+
+
+def cmd_watch_shortcuts(port: int = 7779) -> int:
+    """Clé pour les 3 Raccourcis « anywhere » : ils passent par le relais, sans même Wi-Fi."""
+    import subprocess
+    from . import cloud, relay
+    if not cloud.load_credentials():
+        print("First, connect this Mac to your Awaytap account (one click in the browser).")
+        ns = argparse.Namespace(command="link", no_browser=False, watch=False)
+        if cmd_cloud(ns) != 0:
+            return 1
+    try:
+        key = relay.pair_shortcuts()
+    except cloud.CloudError as e:
+        return _fail(e)
+    cmd_watch(False, port, quiet=True)  # le relais tourne avec le pont, et démarre avec le Mac
+    copied = subprocess.run(["pbcopy"], input=key, text=True, capture_output=True).returncode == 0
+    print("✓ Shortcuts key created. It works anywhere: any Wi-Fi or mobile data.")
+    print(f"  Key: {key}")
+    if copied:
+        print("  It is in your clipboard: paste it on your iPhone (same Apple ID, Handoff on).")
+    print(f"  Add the 3 shortcuts from {cloud.site_url()}/shortcuts.html#anywhere and paste the key when asked.")
+    print("  The shortcuts see the state (project, waiting or running), never your code or the command.")
+    print("  Lost the phone? Remove \"iPhone Shortcuts\" from your devices on the dashboard.")
+    return 0
+
+
+_TYPES = {"watchos": "Apple Watch", "shortcuts": "iPhone Shortcuts", "sms": "Phone (SMS)"}
+
+
+def cmd_devices(action, selector, yes: bool) -> int:
+    """Appareils qui peuvent piloter ce Mac. Ceux appairés ailleurs attendent un « allow » ici."""
+    from . import cloud, relay
+    try:
+        if action == "allow":
+            waiting = [d for d in relay.list_devices() if d["status"] == "not allowed"]
+            sel = (selector or "").strip()
+            hit = [d for d in waiting if d["id"].startswith(sel.lower()) or d["name"] == sel] if sel else waiting
+            if len(hit) != 1:
+                print("No device waiting to be allowed." if not waiting else
+                      "Several devices match: give the id shown by `awaytap devices`.")
+                return 1
+            d = hit[0]
+            kind = _TYPES.get(d["platform"], d["platform"])
+            print(f"\"{d['name']}\" ({kind}, id {d['id'][:8]}) will be able to send prompts and approve")
+            print("permissions on this Mac. Only allow a device you set up yourself.")
+            if not yes:
+                try:
+                    reply = input("Allow it? [y/N] ").strip().lower()
+                except EOFError:
+                    reply = ""
+                if reply not in ("y", "yes", "o", "oui"):
+                    print("Not allowed. Remove it from your dashboard if you don't know it.")
+                    return 1
+            relay.allow_device(d["id"])
+            print(f"✓ \"{d['name']}\" is allowed on this Mac.")
+            return 0
+        if action == "forget":
+            n = relay.forget_device(selector or "")
+            print(f"✓ {n} device{'s' if n != 1 else ''} no longer allowed on this Mac.")
+            return 0
+        devs = relay.list_devices()
+    except cloud.CloudError as e:
+        return _fail(e)
+    if not devs:
+        print("No Apple Watch, Shortcuts or phone on your account yet. Add the Watch shortcuts with: awaytap watch --shortcuts")
+        return 0
+    for d in devs:
+        print(f"  {d['id'][:8]}  {d['name']:<22} {_TYPES.get(d['platform'], d['platform']):<17} {d['status']}")
+    if any(d["status"] == "not allowed" for d in devs):
+        print("\n  \"not allowed\": this Mac ignores it. If it's yours: awaytap devices allow <id>")
+    return 0
+
+
+def cmd_uninstall(dry_run: bool, yes: bool, keep_data: bool) -> int:
+    """Retire Awaytap de ce Mac (voir uninstall.py)."""
+    from . import uninstall
+    items = uninstall.plan(keep_data)
+    if not items:
+        print("Nothing to remove: Awaytap isn't installed on this Mac.")
+        return 0
+    print("This removes:")
+    for label, path in items:
+        print(f"  - {label}: {str(path).replace(str(uninstall._home()), '~', 1)}")
+    if keep_data:
+        print("  (keeping ~/.awaytap: keys, settings and the Whisper model)")
+    print("Your account and synced history stay online: delete them from the dashboard › Settings.")
+    if dry_run:
+        print("\nDry run: nothing was removed.")
+        return 0
+    if not yes:
+        if not sys.stdin.isatty():
+            print("\nRun `awaytap uninstall --yes` to confirm.")
+            return 1
+        if input("\nRemove Awaytap? [y/N] ").strip().lower() not in ("y", "yes", "o", "oui"):
+            print("Cancelled.")
+            return 1
+    for line in uninstall.run(keep_data):
+        print(f"✓ {line}")
+    print("Awaytap is uninstalled. Open a new terminal tab to refresh your PATH.")
+    return 0
+
+
+def cmd_update(check_only: bool = False, back: bool = False, source: str = "",
+               background: bool = False) -> int:
+    from . import update
+    try:
+        if source and background:
+            update.install_from_background(Path(source))  # hook: silent, never blocks the session
+            return 0
+        if source:
+            r = update.install_from_locked(Path(source))
+            if r is None:
+                print("Another update is already running.")
+                return 0
+            if r["from"] == r["to"]:
+                print(f"✓ Awaytap {r['to']} is already installed.")
+                return 0
+            print(f"✓ Updated Awaytap {r['from']} → {r['to']} from the Claude Code plugin.")
+            print("  Undo with: awaytap update --rollback")
+        elif back:
+            r = update.rollback()
+            print(f"✓ Back to Awaytap {r['to']} (was {r['from']}).")
+        elif check_only:
+            r = update.check()
+            if r["current"] is None:
+                print(f"Latest release: {r['latest']}. This copy wasn't installed with the installer.")
+            elif r["available"]:
+                print(f"Awaytap {r['latest']} is available (you have {r['current']}). Run: awaytap update")
+            else:
+                print(f"✓ Awaytap {r['current']} is up to date.")
+            return 0
+        else:
+            print(f"Checking {update.site()} …")
+            r = update.apply()
+            if r["from"] == r["to"]:
+                print(f"✓ Awaytap {r['to']} is already the latest.")
+                return 0
+            print(f"✓ Updated Awaytap {r['from']} → {r['to']} (checksum verified).")
+            print("  Undo with: awaytap update --rollback")
+        for note in r["notes"]:
+            print(f"  · {note}")
+        return 0
+    except update.UpdateError as e:
+        return _fail(e)
+
+
+def cmd_doctor() -> int:
+    ok = True
+
+    def line(good: bool, label: str, detail: str) -> None:
+        nonlocal ok
+        ok = ok and good
+        print(f"{'✓' if good else '✗'} {label:<16} {detail}")
+
+    try:
+        line(True, "Claude Code", find_claude())
+    except SystemExit as e:
+        line(False, "Claude Code", str(e))
+    codex = os.environ.get("AWAYTAP_CODEX_BIN") or shutil.which("codex")
+    print(f"{'✓' if codex else '·'} {'Codex':<16} {codex or 'not installed (optional)'}")
+    s = transcribe.status()
+    line(bool(s["whisper"]), "whisper-cli", s["whisper"] or s.get("whisper_error", ""))
+    line(bool(s["model"]), "Whisper model", s["model"] or s.get("model_error", ""))
+    live = registry.list_live()
+    print(f"  live sessions: {len(live)}" + (f" (current: {live[0]['id']})" if live else ""))
+    from . import cloud
+    creds = cloud.load_credentials()
+    print(f"  account sync: {'connected (' + creds['device_name'] + ')' if creds else 'not connected (awaytap link)'}")
+    if creds:
+        st = cloud.load_sync_state()
+
+        def ago(t):
+            s = int(time.time() - t)
+            return "just now" if s < 90 else f"{s // 60} min ago" if s < 3600 else f"{s // 3600} h ago"
+        if st.get("last_ok"):
+            extra = f", {st['excluded']} excluded" if st.get("excluded") else ""
+            print(f"  last sync: {ago(st['last_ok'])} ({st.get('sessions', 0)} session(s){extra})")
+        else:
+            print("  last sync: never (open Awaytap.app or run `awaytap sync`)")
+        if st.get("last_error") and st.get("last_error_at", 0) > st.get("last_ok", 0):
+            print(f"  ✗ last error: {st['last_error']} ({ago(st['last_error_at'])})")
+    pv = cloud.load_privacy()
+    if pv["exclude"] or pv["mask_names"]:
+        print(f"  private projects: {', '.join(pv['exclude']) or 'none excluded'}" + (" · names hidden" if pv["mask_names"] else ""))
+    from . import update
+    v = update.installed_version()
+    print(f"  version: {v or 'source checkout'}")
+    print(f"  python: {sys.executable} ({sys.version.split()[0]})")
+    if update.notice():
+        print(f"  ↑ {update.notice()}")
+    return 0 if ok else 1
+
+
+def _tie_to_parent() -> None:
+    """Lancé par Awaytap.app (AWAYTAP_PARENT_PID) : s'arrêter si l'app disparaît, même tuée
+    brutalement, pour ne pas laisser de processus orphelins (ex. Whisper, ~675 Mo)."""
+    import threading
+
+    parent = os.environ.get("AWAYTAP_PARENT_PID")
+    if not parent:
+        return
+
+    def watch() -> None:
+        while True:
+            if os.getppid() != int(parent):
+                os._exit(0)
+            time.sleep(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _run_tied(argv_child) -> int:
+    """Lance un programme externe et l'arrête si Awaytap.app disparaît."""
+    import subprocess
+
+    child = subprocess.Popen(argv_child)
+    parent = os.environ.get("AWAYTAP_PARENT_PID")
+    try:
+        while child.poll() is None:
+            if parent and os.getppid() != int(parent):
+                break
+            time.sleep(1)
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+    return child.returncode or 0
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] != ["whisper-server"]:  # whisper-server : _run_tied arrête d'abord son enfant
+        _tie_to_parent()
+    # `claude`, `codex` et `run` transmettent tout le reste tel quel à l'outil.
+    if argv and argv[0] == "claude":
+        return launcher.run(claude_argv(argv[1:]), tool="claude")
+    if argv and argv[0] == "codex":
+        return launcher.run(codex_argv(argv[1:]), tool="codex")
+    if argv and argv[0] == "run":
+        rest = argv[1:]
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        if not rest:
+            sys.exit("usage: awaytap run -- CMD [args…]")
+        return launcher.run(rest, tool=os.path.basename(rest[0]))
+    if argv and argv[0] == "hook":
+        return hook.main()
+
+    p = argparse.ArgumentParser(prog="awaytap", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("ls", help="live sessions and their state")
+    s = sub.add_parser("send", help="send text to a session")
+    s.add_argument("text")
+    s.add_argument("--no-submit", action="store_true", help="type the text without pressing Enter")
+    for name, help_text in (("approve", "approve the requested permission"),
+                            ("deny", "deny the requested permission"),
+                            ("stop", "interrupt the agent")):
+        sub.add_parser(name, help=help_text)
+    stt = sub.add_parser("status", help="detailed state of the session")
+    stt.add_argument("--json", action="store_true")
+    lk = sub.add_parser("link", help="connect this Mac to your Awaytap account (metadata sync)")
+    lk.add_argument("--no-browser", action="store_true", help="only print the code and the link")
+    sub.add_parser("unlink", help="delete this Mac's local key (sync stops)")
+    pv = sub.add_parser("privacy", help="private projects: exclude from sync or hide names")
+    pv.add_argument("action", nargs="?", choices=("show", "exclude", "include", "mask"), default="show")
+    pv.add_argument("value", nargs="?", help="project pattern (exclude/include) or on/off (mask)")
+    sy = sub.add_parser("sync", help="send metadata to your account")
+    sy.add_argument("--watch", action="store_true", help="continuously (used by Awaytap.app)")
+    ap = sub.add_parser("app", help="open the Awaytap app (local server)")
+    ap.add_argument("--port", type=int, default=47800)
+    ap.add_argument("--no-open", action="store_true", help="don't open the browser")
+    wt = sub.add_parser("watch", help="Apple Watch: connect a Watch (CODE) and run the bridge at login")
+    wt.add_argument("code", nargs="?", help="the code shown on the Watch")
+    wt.add_argument("--port", type=int, default=7779)
+    wt.add_argument("--off", action="store_true", help="stop the bridge and remove it from login")
+    wt.add_argument("--shortcuts", action="store_true", help="key for the iPhone/Watch shortcuts that work anywhere")
+    wt.add_argument("--allow-prompt", action="store_true",
+                    help="let the same-Wi-Fi bridge accept typed text (unencrypted: home networks only)")
+    dv = sub.add_parser("devices", help="devices that can control this Mac; allow one paired elsewhere")
+    dv.add_argument("action", nargs="?", choices=["list", "allow", "forget"], default="list")
+    dv.add_argument("selector", nargs="?", help="device id (start of it) or exact name")
+    dv.add_argument("--yes", action="store_true", help="allow without asking")
+    rm = sub.add_parser("remote", help="local network bridge for the Watch and Shortcuts (key required)")
+    rm.add_argument("--port", type=int, default=7779)
+    rm.add_argument("--new-key", action="store_true", help="generate a new key (the old one stops working)")
+    rm.add_argument("--show-key", action="store_true", help="print the key and exit")
+    rm.add_argument("--allow-prompt", action="store_true",
+                    help="also accept typed text over the local network (unencrypted: home networks only)")
+    ms = sub.add_parser("messages", help="iMessage bridge (prototype, opt-in): control the session from Messages")
+    ms.add_argument("action", nargs="?", choices=("status", "enable", "run", "test", "disable"), default="status")
+    ms.add_argument("--handle", help="your own phone number or Apple ID email (default: detected)")
+    ms.add_argument("--prefix", help="message prefix (default: '@a' or 'away')")
+    ms.add_argument("--notify", choices=("after_message", "always", "off"),
+                    help="when to text you (default after_message: for 3 h after you last texted)")
+    hs = sub.add_parser("history", help="session history")
+    hs.add_argument("--json", action="store_true")
+    hs.add_argument("--limit", type=int, default=10)
+    t = sub.add_parser("transcribe", help="transcribe a WAV file (JSON output)")
+    t.add_argument("wav")
+    t.add_argument("--lang", help="language (default: $AWAYTAP_LANG, or auto-detect)")
+    sub.add_parser("doctor", help="check the installation")
+    sub.add_parser("whisper-server", help="keep Whisper in memory (faster dictation)")
+    up = sub.add_parser("update", help="install the latest release (keeps the previous one for --rollback)")
+    up.add_argument("--check", action="store_true", help="only say whether a newer release exists")
+    up.add_argument("--rollback", action="store_true", help="go back to the version before the last update")
+    up.add_argument("--from", dest="source", default="", help=argparse.SUPPRESS)  # the plugin's copy
+    up.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
+    un = sub.add_parser("uninstall", help="remove Awaytap from this Mac")
+    un.add_argument("--dry-run", action="store_true", help="show what would be removed, change nothing")
+    un.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    un.add_argument("--keep-data", action="store_true", help="keep ~/.awaytap (keys, settings, Whisper model)")
+    for sp in sub.choices.values():
+        if sp.prog.split()[-1] in ("send", "approve", "deny", "stop", "status"):
+            sp.add_argument("--session", help="session id (default: the current session)")
+    args = p.parse_args(argv)
+
+    if args.command == "ls":
+        return cmd_ls()
+    if args.command == "send":
+        return cmd_send(args.text, args.session, not args.no_submit)
+    if args.command in ("approve", "deny", "stop"):
+        return cmd_action(args.command, args.session)
+    if args.command == "status":
+        return cmd_status(args.session, args.json)
+    if args.command == "history":
+        return cmd_history(args.json, args.limit)
+    if args.command in ("link", "unlink", "sync"):
+        return cmd_cloud(args)
+    if args.command == "privacy":
+        return cmd_privacy(args)
+    if args.command == "watch":
+        if args.shortcuts and not args.off:
+            return cmd_watch_shortcuts(args.port)
+        if args.code and not args.off:
+            return cmd_watch_pair(args.code, args.port)
+        return cmd_watch(args.off, args.port, allow_prompt=args.allow_prompt)
+    if args.command == "devices":
+        return cmd_devices(args.action, args.selector, args.yes)
+    if args.command == "remote":
+        from . import remote
+        if args.show_key:
+            print(remote.load_key(args.new_key))
+            return 0
+        return remote.serve(args.port, rotate=args.new_key, allow_prompt=args.allow_prompt)
+    if args.command == "messages":
+        from . import messages
+        return messages.main(args)
+    if args.command == "app":
+        from . import server
+        return server.serve(args.port, open_browser=not args.no_open)
+    if args.command == "whisper-server":
+        try:
+            argv_ws = transcribe.server_argv()
+        except transcribe.TranscribeError as e:
+            return _fail(e)
+        return _run_tied(argv_ws)
+    if args.command == "transcribe":
+        return cmd_transcribe(args.wav, args.lang)
+    if args.command == "uninstall":
+        return cmd_uninstall(args.dry_run, args.yes, args.keep_data)
+    if args.command == "update":
+        return cmd_update(args.check, args.rollback, args.source, args.background)
+    return cmd_doctor()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

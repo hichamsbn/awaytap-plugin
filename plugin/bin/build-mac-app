@@ -1,0 +1,37 @@
+#!/bin/sh
+# Construit build/Awaytap.app (app de la barre de menus) avec swiftc — pas de projet Xcode.
+set -e
+SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+APP="$ROOT/build/Awaytap.app"
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS"
+
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>Awaytap</string>
+  <key>CFBundleIdentifier</key><string>dev.awaytap.hub</string>
+  <key>CFBundleName</key><string>Awaytap</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Awaytap records your voice only while you hold the shortcut, and transcribes it on this Mac.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Awaytap connects to your wristband to receive your voice and button presses, and to make it vibrate.</string>
+  <key>AwaytapCLI</key><string>$ROOT/bin/awaytap</string>
+</dict>
+</plist>
+EOF
+
+swiftc -O -swift-version 5 \
+  -framework AppKit -framework AVFoundation -framework Carbon -framework CoreBluetooth -framework ServiceManagement \
+  -o "$APP/Contents/MacOS/Awaytap" "$ROOT/agent/mac/AwaytapHub.swift"
+
+codesign --force --sign - "$APP" >/dev/null 2>&1
+echo "OK : $APP"
