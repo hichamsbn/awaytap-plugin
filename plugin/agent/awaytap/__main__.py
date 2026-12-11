@@ -189,6 +189,84 @@ def cmd_history(as_json: bool, limit: int) -> int:
     return 0
 
 
+def cmd_rules(action: str, value, as_json: bool) -> int:
+    from . import autopilot, plan
+    rep = autopilot.report(7)
+    if as_json:
+        print(json.dumps({"plan": plan.status(), **rep}, ensure_ascii=False))
+        return 0
+    st = rep["stats"]
+    if action == "add":
+        if not plan.pro_active():
+            return _fail(ValueError(f"Autopilot rules are part of Awaytap Pro: run `awaytap pro trial` "
+                                    f"(14 days free) or see {plan.UPGRADE_URL}"))
+        try:
+            pick = rep["suggestions"][int(value) - 1]
+        except (TypeError, ValueError, IndexError):
+            return _fail(ValueError("give the number of a suggestion: awaytap rules add 1"))
+        try:
+            rule = autopilot.add_rule(pick["tool"], pick["kind"], pick["value"], pick.get("project"))
+        except ValueError as e:
+            return _fail(e)
+        print(f"Autopilot rule added: {autopilot.describe(rule)}")
+        return 0
+    if action == "rm":
+        if not value or not autopilot.remove_rule(str(value)):
+            return _fail(ValueError("unknown rule id (see `awaytap rules`)"))
+        print("Rule removed.")
+        return 0
+    print(f"Last 7 days: {st['interruptions']} interruptions, the agent waited {_hours(st['wait_s'])} "
+          f"(median {round(st['median_wait_s'])} s per request).")
+    if st["auto_approved"]:
+        print(f"Autopilot approved {st['auto_approved']} requests: about {_hours(st['saved_s'])} saved.")
+    print()
+    print("Rules:" if rep["rules"] else "No rules yet.")
+    for r in rep["rules"]:
+        state = " (paused)" if r.get("paused") else ""
+        print(f"  {r['id']}  {r['label']}{state}  · used {r.get('hits') or 0}×")
+    if rep["suggestions"]:
+        print("\nSuggested (you always approve these):")
+        for i, sg in enumerate(rep["suggestions"], 1):
+            print(f"  {i}. {sg['label']}  · approved {sg['approvals']}×, {_hours(sg['wait_s'])} waiting")
+        print("\nAdd one with: awaytap rules add 1")
+    if not plan.pro_active():
+        print(f"\nRules run with Awaytap Pro ({plan.PRICE_MONTHLY}/month). Try it free for "
+              f"{plan.TRIAL_DAYS} days: awaytap pro trial")
+    return 0
+
+
+def cmd_pro(action: str) -> int:
+    from . import plan
+    if action == "trial":
+        try:
+            st = plan.start_trial()
+        except ValueError as e:
+            return _fail(e)
+        print(f"Awaytap Pro trial started: {st['days_left']} days. Open the app with `awaytap app`.")
+        return 0
+    st = plan.status()
+    label = {"pro": "Awaytap Pro", "trial": f"Pro trial, {st['days_left']} day(s) left", "free": "Free"}[st["plan"]]
+    print(f"Plan: {label}")
+    if st["plan"] != "pro":
+        print(f"\nAwaytap Pro: {plan.PRICE_MONTHLY}/month, or {plan.PRICE_YEARLY_MONTHLY}/month billed yearly")
+        for f in plan.PRO_FEATURES:
+            print(f"  · {f}")
+        if not st["trial_used"]:
+            print("\nTry it free for 14 days: awaytap pro trial")
+        print(f"Upgrade: {plan.UPGRADE_URL}")
+    return 0
+
+
+def cmd_recap(out: str) -> int:
+    from . import recap
+    data = recap.build(history.load_sessions())
+    path = Path(out or Path.home() / "Desktop" / "awaytap-recap.svg").expanduser()
+    path.write_text(recap.svg(data))
+    print(f"{_hours(data['active_s'])} with your agent, {data['sessions']} sessions, "
+          f"{data['streak']}-day streak. Card: {path}")
+    return 0
+
+
 def _open_browser(url: str) -> bool:
     """Open the page in the default browser (macOS `open`). False over SSH or without a display."""
     import subprocess
@@ -678,6 +756,14 @@ def main(argv=None) -> int:
     hs = sub.add_parser("history", help="session history")
     hs.add_argument("--json", action="store_true")
     hs.add_argument("--limit", type=int, default=10)
+    ru = sub.add_parser("rules", help="Autopilot: interruptions, suggested and active rules (Pro)")
+    ru.add_argument("action", nargs="?", choices=("list", "add", "rm"), default="list")
+    ru.add_argument("value", nargs="?", help="suggestion number (add) or rule id (rm)")
+    ru.add_argument("--json", action="store_true")
+    pr = sub.add_parser("pro", help="your plan; start the 14-day Pro trial")
+    pr.add_argument("action", nargs="?", choices=("status", "trial"), default="status")
+    rc = sub.add_parser("recap", help="your week with your agent, as a card to share")
+    rc.add_argument("--out", default="", help="where to write the SVG (default: Desktop)")
     t = sub.add_parser("transcribe", help="transcribe a WAV file (JSON output)")
     t.add_argument("wav")
     t.add_argument("--lang", help="language (default: $AWAYTAP_LANG, or auto-detect)")
@@ -710,6 +796,12 @@ def main(argv=None) -> int:
         return cmd_status(args.session, args.json)
     if args.command == "history":
         return cmd_history(args.json, args.limit)
+    if args.command == "rules":
+        return cmd_rules(args.action, args.value, args.json)
+    if args.command == "pro":
+        return cmd_pro(args.action)
+    if args.command == "recap":
+        return cmd_recap(args.out)
     if args.command in ("link", "unlink", "sync"):
         return cmd_cloud(args)
     if args.command == "privacy":

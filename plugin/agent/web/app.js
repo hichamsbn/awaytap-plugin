@@ -1,4 +1,4 @@
-// App Awaytap — lecture seule (sauf la description des projets).
+// Awaytap app: sessions (read only), project descriptions, Autopilot (pro.js) and the weekly recap.
 const view = document.getElementById("view");
 const STATE = {
   starting: "starting", idle: "waiting for your prompt", working: "working",
@@ -60,7 +60,7 @@ async function renderHome() {
     <section id="live">${liveCard(live)}</section>
     ${unmanaged ? `<section>${unmanaged}</section>` : ""}
     <section class="card">
-      <div class="live" style="margin-bottom:14px"><p class="label" style="margin:0">Vue d'ensemble</p>
+      <div class="live" style="margin-bottom:14px"><p class="label" style="margin:0">Overview</p>
         <span class="muted">Current project: ${esc(s.current_project || "—")}</span></div>
       <div class="grid g3">
         <div class="metric"><span>Sessions</span><b>${s.sessions}</b></div>
@@ -120,15 +120,21 @@ async function renderProject(name) {
         body: JSON.stringify({ description: desc.value }),
       });
       saved.textContent = "Saved";
-    } catch (e) { saved.textContent = "Échec : " + e.message; }
+    } catch (e) { saved.textContent = "Failed: " + e.message; }
   };
   desc.oninput = () => { saved.textContent = ""; };
 }
 
 async function route() {
   const m = location.hash.match(/^#\/projet\/(.+)$/);
+  const tab = location.hash.startsWith("#/autopilot") ? "autopilot" : location.hash.startsWith("#/recap") ? "recap" : "home";
+  document.querySelectorAll(".tabs a").forEach((a) => {
+    if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  });
   try {
     if (m) await renderProject(decodeURIComponent(m[1]));
+    else if (tab === "autopilot") await renderAutopilot();
+    else if (tab === "recap") await renderRecap();
     else await renderHome();
     document.getElementById("updated").textContent = "updated · " + new Date().toLocaleTimeString();
   } catch (e) {
@@ -153,4 +159,4 @@ function connectLive() {
 window.addEventListener("hashchange", route);
 route();
 connectLive();
-setInterval(() => { if (!location.hash.startsWith("#/projet/")) route(); }, 60000);
+setInterval(() => { if (!location.hash || location.hash === "#/") route(); }, 60000);

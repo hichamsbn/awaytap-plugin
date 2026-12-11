@@ -71,6 +71,11 @@ def to_event(payload: dict) -> dict:
         event["transcript_path"] = payload["transcript_path"]
     if name == "PermissionRequest":
         event["summary"] = summarize_tool(payload.get("tool_name", "?"), payload.get("tool_input"))
+        # For Autopilot (rules and the local log, never synced): the tool and its target.
+        tool_input = payload.get("tool_input") or {}
+        event["tool"] = str(payload.get("tool_name") or "?")[:80]
+        event["detail"] = str(tool_input.get("command") or tool_input.get("file_path") or tool_input.get("url")
+                              or tool_input.get("pattern") or tool_input.get("path") or "")[:500]
         event["wait"] = True  # le lanceur peut garder la connexion ouverte jusqu'à la décision
     return event
 

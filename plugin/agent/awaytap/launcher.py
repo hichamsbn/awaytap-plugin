@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import registry
+from . import autopilot, plan, registry
 from . import state as st
 
 AGENT_DIR = str(Path(__file__).resolve().parents[1])
@@ -66,6 +66,7 @@ def new_session_id() -> str:
 
 
 def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None) -> int:
+    tool_name = tool
     session_id = session_id or new_session_id()
     sock_path = str(registry.socket_path(session_id))
 
@@ -123,6 +124,20 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
     last_touch = 0.0
     last_keyboard = 0.0                     # dernière frappe réelle (pas une injection)
     held: Optional[socket.socket] = None    # hook PermissionRequest en attente d'une décision
+    project = os.path.basename(os.getcwd().rstrip("/"))
+    open_request: Optional[dict] = None     # demande de permission en cours (journal Autopilot)
+
+    def log_request(outcome: str, via: str) -> None:
+        """Note la demande en cours comme répondue (Autopilot : interruptions et temps d'attente)."""
+        nonlocal open_request
+        if open_request is None:
+            return
+        req, open_request = open_request, None
+        try:
+            autopilot.record({**req, "outcome": outcome, "via": via,
+                              "wait_s": round(time.time() - req["ts"], 1)})
+        except OSError:
+            pass
 
     def release_held(decision: Optional[str]) -> None:
         """Répond au hook en attente : "allow", "deny", ou None (rend la main à la boîte)."""
@@ -171,6 +186,8 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
         if err:
             raise ValueError(err)
         acted_on = meta["pending"]
+        if meta["state"] == st.PERMISSION:
+            log_request(action, str(req.get("via") or "awaytap"))
         if held is not None and action in st.HOOK_DECISIONS:
             # Voie officielle : la décision passe par le hook de Claude Code.
             via = "hook"
@@ -184,11 +201,36 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
         return {"ok": True, "session": session_id, "action": action, "target": acted_on, "via": via}
 
     def handle_event(req: dict) -> Optional[dict]:
+        nonlocal open_request
         for key in ("claude_session_id", "transcript_path"):
             if req.get(key) and meta.get(key) != req[key]:
                 meta[key] = req[key]
                 registry.write(meta)
         release_held(None)  # un nouvel événement rend caduque une attente précédente
+        name = req.get("event")
+        if open_request is not None and name != "PermissionRequest":
+            # Répondue dans le terminal : l'outil a tourné (oui) ou le tour s'est arrêté (non).
+            log_request("approve" if name in ("PreToolUse", "PostToolUse") else "deny", "terminal")
+        if name == "PermissionRequest":
+            tool, detail = str(req.get("tool") or ""), str(req.get("detail") or "")
+            rule = None
+            if tool and plan.pro_active():
+                try:
+                    rule = autopilot.find_rule(tool, detail, project)
+                except OSError:
+                    rule = None
+            if rule is not None:
+                # Autopilot : règle acceptée par l'utilisateur, demande sûre : approuvée tout de suite.
+                try:
+                    autopilot.record({"ts": time.time(), "project": project, "tool": tool, "detail": detail,
+                                      "outcome": "auto", "via": "autopilot", "wait_s": 0, "rule": rule.get("id"),
+                                      "agent": tool_name})
+                except OSError:
+                    pass
+                set_state(st.WORKING)
+                return {"ok": True, "decision": "allow"}
+            open_request = {"ts": time.time(), "project": project, "tool": tool or "?",
+                            "detail": autopilot.normalize(detail or req.get("summary") or ""), "agent": tool_name}
         new_state, pending_action = st.apply_event(meta["state"], req)
         set_state(new_state, pending_action)
         if (req.get("event") == "PermissionRequest" and req.get("wait")
@@ -256,6 +298,7 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
                         continue
                     _write_all(master, data)
                     if meta["state"] == st.PERMISSION:
+                        log_request("approve" if data[:1] in (b"\r", b"1", b"2") else "deny", "terminal")
                         # Tu réponds toi-même au clavier : le bracelet ne doit plus
                         # pouvoir envoyer une touche dans une boîte peut-être fermée.
                         set_state(st.WORKING)

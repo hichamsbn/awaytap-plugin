@@ -4,11 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Awaytap</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header class="top">
-    <a href="#/" class="brand"><span class="dot"></span>Awaytap</a>
+    <a href="#/" class="brand"><span class="mark" aria-hidden="true"></span>awaytap</a>
+    <nav class="tabs" aria-label="Sections">
+      <a href="#/" data-tab="home">Overview</a>
+      <a href="#/autopilot" data-tab="autopilot">Autopilot <span class="pro">Pro</span></a>
+      <a href="#/recap" data-tab="recap">Recap</a>
+    </nav>
     <span class="muted" id="updated"></span>
   </header>
 
@@ -16,6 +22,7 @@
     <p class="muted">Loading…</p>
   </main>
 
+  <script src="/pro.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

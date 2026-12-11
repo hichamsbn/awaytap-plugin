@@ -1,7 +1,8 @@
 """`awaytap app` : l'app Awaytap, servie en local sur http://127.0.0.1:47800.
 
 Lecture seule pour les sessions (l'app ne pilote rien, c'est le rôle du
-bracelet). Seule écriture : la description de chaque projet.
+bracelet). Écritures : la description de chaque projet, les règles Autopilot
+et l'essai Pro.
 
 Sécurité locale :
 - écoute uniquement sur 127.0.0.1 ;
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
-from . import history, registry
+from . import autopilot, history, plan, recap, registry
 
 DEFAULT_PORT = 47800
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
@@ -189,7 +190,7 @@ def make_handler(data: Data, port: int):
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
                 return self._static("index.html", "text/html; charset=utf-8")
-            if path in ("/app.js", "/style.css"):
+            if path in ("/app.js", "/pro.js", "/style.css"):
                 ctype = "text/javascript" if path.endswith(".js") else "text/css"
                 return self._static(path[1:], ctype + "; charset=utf-8")
             if path == "/api/overview":
@@ -201,6 +202,62 @@ def make_handler(data: Data, port: int):
                 return self._json(detail) if detail else self._error(HTTPStatus.NOT_FOUND, "unknown project")
             if path == "/api/events":
                 return self._events()
+            if path == "/mark.svg":
+                return self._static("mark.svg", "image/svg+xml")
+            if path == "/api/autopilot":
+                return self._json({"plan": plan.status(), "offer": plan.offer(), **autopilot.report(7)})
+            if path == "/api/recap":
+                return self._json(recap.build(data.sessions()))
+            if path == "/recap.svg":
+                return self._send(HTTPStatus.OK, recap.svg(recap.build(data.sessions())).encode(),
+                                  "image/svg+xml; charset=utf-8")
+            self._error(HTTPStatus.NOT_FOUND, "not found")
+
+        def _write_ok(self) -> bool:
+            if not self._host_ok():
+                self._error(HTTPStatus.FORBIDDEN, "host refused")
+                return False
+            if self.headers.get("X-Awaytap") != "1" or "json" not in self.headers.get("Content-Type", ""):
+                self._error(HTTPStatus.FORBIDDEN, "request refused")
+                return False
+            return True
+
+        def _body(self) -> dict:
+            length = min(int(self.headers.get("Content-Length", 0) or 0), 64 * 1024)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("expected a JSON object")
+            return body
+
+        def do_POST(self):
+            if not self._write_ok():
+                return
+            path = urlparse(self.path).path
+            try:
+                body = self._body()
+                if path == "/api/pro/trial":
+                    return self._json({"plan": plan.start_trial()})
+                if path == "/api/rules":
+                    if not plan.pro_active():
+                        return self._error(HTTPStatus.PAYMENT_REQUIRED, "Autopilot rules are part of Awaytap Pro")
+                    rule = autopilot.add_rule(body.get("tool", ""), body.get("kind", ""),
+                                              body.get("value", ""), body.get("project"))
+                    return self._json({"rule": dict(rule, label=autopilot.describe(rule))})
+                if path.startswith("/api/rules/") and path.endswith("/pause"):
+                    rule = autopilot.set_paused(path.split("/")[3], bool(body.get("paused", True)))
+                    return self._json({"rule": rule}) if rule else self._error(HTTPStatus.NOT_FOUND, "unknown rule")
+            except ValueError as e:
+                return self._error(HTTPStatus.BAD_REQUEST, str(e))
+            self._error(HTTPStatus.NOT_FOUND, "not found")
+
+        def do_DELETE(self):
+            if not self._write_ok():
+                return
+            path = urlparse(self.path).path
+            if path.startswith("/api/rules/"):
+                if autopilot.remove_rule(path.split("/")[3]):
+                    return self._json({"ok": True})
+                return self._error(HTTPStatus.NOT_FOUND, "unknown rule")
             self._error(HTTPStatus.NOT_FOUND, "not found")
 
         def do_PUT(self):
