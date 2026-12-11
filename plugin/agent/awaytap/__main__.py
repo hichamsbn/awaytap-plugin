@@ -466,6 +466,19 @@ def cmd_uninstall(dry_run: bool, yes: bool, keep_data: bool) -> int:
     return 0
 
 
+def cmd_setup_app(source: str) -> int:
+    """Called by Awaytap.app on launch: prints one JSON line the app reads."""
+    import json
+    from . import update
+    try:
+        r = update.setup_from_app(Path(source))
+    except (update.UpdateError, OSError) as e:
+        print(json.dumps({"error": str(e)}))
+        return 1
+    print(json.dumps(r))
+    return 0
+
+
 def cmd_update(check_only: bool = False, back: bool = False, source: str = "",
                background: bool = False) -> int:
     from . import update
@@ -675,6 +688,9 @@ def main(argv=None) -> int:
     up.add_argument("--rollback", action="store_true", help="go back to the version before the last update")
     up.add_argument("--from", dest="source", default="", help=argparse.SUPPRESS)  # the plugin's copy
     up.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
+    sa = sub.add_parser("setup-app")  # first launch of the downloaded Awaytap.app; not listed
+    sa.add_argument("source")
+    sub.metavar = "{" + ",".join(c for c in sub.choices if c != "setup-app") + "}"
     un = sub.add_parser("uninstall", help="remove Awaytap from this Mac")
     un.add_argument("--dry-run", action="store_true", help="show what would be removed, change nothing")
     un.add_argument("--yes", action="store_true", help="don't ask for confirmation")
@@ -728,6 +744,8 @@ def main(argv=None) -> int:
         return cmd_transcribe(args.wav, args.lang)
     if args.command == "uninstall":
         return cmd_uninstall(args.dry_run, args.yes, args.keep_data)
+    if args.command == "setup-app":
+        return cmd_setup_app(args.source)
     if args.command == "update":
         return cmd_update(args.check, args.rollback, args.source, args.background)
     return cmd_doctor()

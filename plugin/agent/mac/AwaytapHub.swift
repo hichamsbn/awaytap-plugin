@@ -15,7 +15,12 @@ import Carbon.HIToolbox
 import CoreBluetooth
 import ServiceManagement
 
-let cliPath = Bundle.main.object(forInfoDictionaryKey: "AwaytapCLI") as? String ?? "awaytap"
+let awaytapHome = ProcessInfo.processInfo.environment["AWAYTAP_HOME"] ?? (NSHomeDirectory() + "/.awaytap")
+/// The copy of Awaytap inside the downloaded app (Contents/Resources/awaytap), absent in a local build.
+let bundledCopy: URL? = Bundle.main.resourceURL.map { $0.appendingPathComponent("awaytap") }
+    .flatMap { FileManager.default.fileExists(atPath: $0.appendingPathComponent("VERSION").path) ? $0 : nil }
+/// A local build (installer) names its awaytap command; the downloaded app uses ~/.awaytap/app.
+let cliPath = Bundle.main.object(forInfoDictionaryKey: "AwaytapCLI") as? String ?? (awaytapHome + "/app/bin/awaytap")
 let sendDelay: TimeInterval = 2.0
 let bandSendTimeout: TimeInterval = 60  // transcription du bracelet non envoyée : abandonnée après 60 s
 
@@ -400,6 +405,8 @@ final class AwaytapHub: NSObject, NSApplicationDelegate {
     private var lastBandState: UInt8 = 255
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if offerMoveToApplications() { return }
+        let firstSetup = setupFromBundle()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setIcon("mic")
         rebuildMenu([])
@@ -433,11 +440,121 @@ final class AwaytapHub: NSObject, NSApplicationDelegate {
         // Suivi des sessions : ce que le bracelet traduira en vibrations.
         Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.pollSessions() }
 
+        if firstSetup == .fresh { DispatchQueue.main.async { [weak self] in self?.welcome() } }
+
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--simulate"), i + 1 < args.count {
             handleAudio(URL(fileURLWithPath: args[i + 1]), simulate: true)
         } else {
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        }
+    }
+
+    // MARK: - Downloaded app: move to Applications, install its copy, welcome
+
+    enum SetupResult { case none, fresh, updated, failed }
+
+    /// Opened straight from the DMG (or from a quarantined copy macOS runs from a random path):
+    /// offer to copy itself into Applications and relaunch from there. True when quitting.
+    private func offerMoveToApplications() -> Bool {
+        let path = Bundle.main.bundlePath
+        guard bundledCopy != nil, path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/") else { return false }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Move Awaytap to your Applications folder?"
+        alert.informativeText = "Awaytap is running from the disk image. It needs to be in Applications to keep working after you eject it."
+        alert.addButton(withTitle: "Move to Applications")
+        alert.addButton(withTitle: "Quit")
+        guard alert.runModal() == .alertFirstButtonReturn else { NSApp.terminate(nil); return true }
+        let fm = FileManager.default
+        let system = "/Applications"
+        let folder = fm.isWritableFile(atPath: system) ? system : NSHomeDirectory() + "/Applications"
+        let dest = URL(fileURLWithPath: folder).appendingPathComponent("Awaytap.app")
+        do {
+            try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+            try fm.copyItem(at: URL(fileURLWithPath: path), to: dest)
+        } catch {
+            let fail = NSAlert()
+            fail.messageText = "Awaytap couldn't be moved"
+            fail.informativeText = "Drag Awaytap into your Applications folder in the Finder, then open it from there.\n\n\(error.localizedDescription)"
+            fail.runModal()
+            NSApp.terminate(nil)
+            return true
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: dest, configuration: config) { _, _ in
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+        return true
+    }
+
+    /// Installs or updates ~/.awaytap/app from the copy inside the app when it's newer, and links the
+    /// awaytap command (what the one-line installer does). Skipped in a local build.
+    private func setupFromBundle() -> SetupResult {
+        guard let src = bundledCopy else { return .none }
+        let read = { (url: URL) in (try? String(contentsOf: url, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let mine = read(src.appendingPathComponent("VERSION")) else { return .none }
+        let installed = read(URL(fileURLWithPath: awaytapHome + "/app/VERSION"))
+        if let installed = installed, !isNewer(mine, than: installed) { return .none }
+        let p = Process()
+        p.executableURL = src.appendingPathComponent("bin/awaytap")
+        p.arguments = ["setup-app", src.path]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        p.environment = env
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return report(setupError: "\(error)") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let out = String(data: data, encoding: .utf8) ?? ""
+        guard p.terminationStatus == 0 else { return report(setupError: out) }
+        return installed == nil ? .fresh : .updated
+    }
+
+    private func isNewer(_ a: String, than b: String) -> Bool {
+        let n = { (v: String) in v.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) } }
+        let x = n(a), y = n(b)
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+
+    private func report(setupError output: String) -> SetupResult {
+        var detail = output
+        if let data = output.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let e = obj["error"] as? String { detail = e }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Awaytap couldn't finish setting up"
+        alert.informativeText = detail.isEmpty
+            ? "Awaytap needs Apple's Command Line Tools. Open Terminal, run xcode-select --install, then open Awaytap again."
+            : detail
+        alert.runModal()
+        return .failed
+    }
+
+    private func welcome() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Awaytap is ready"
+        alert.informativeText = """
+            Awaytap lives in your menu bar.
+
+            In your terminal, start Claude Code with:  awaytap claude
+
+            To approve from your Apple Watch or iPhone on any network, connect this Mac to your account.
+            """
+        alert.addButton(withTitle: "Connect my account")
+        alert.addButton(withTitle: "Later")
+        if alert.runModal() == .alertFirstButtonReturn {
+            DispatchQueue.global().async { _ = runCLI(["link"]) }
         }
     }
 

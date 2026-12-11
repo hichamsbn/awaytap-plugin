@@ -9,6 +9,7 @@ Same source and same checks as the one-line installer:
 - rebuilds the menu bar app if it is installed, and restarts the background services.
 
 Nothing runs with sudo, nothing is written outside ~/.awaytap and ~/Applications/Awaytap.app,
+(setup_from_app, for the downloaded app, also links the awaytap command like the installer),
 and nothing updates by itself: the weekly check (check_weekly) only records that a release exists.
 """
 from __future__ import annotations
@@ -307,6 +308,12 @@ def install_from(src: Path, run: Callable[[list], bool] = _run, force: bool = Fa
         raise UpdateError(f"no Awaytap copy at {src}.")
     if not force and parse_version(version) <= parse_version(current):
         return {"from": current, "to": current, "notes": ["already up to date"]}
+    new = _copy_parts(src)
+    return _swap_in(new, current, version, run)
+
+
+def _copy_parts(src: Path) -> Path:
+    """Copy VERSION, agent/ and bin/ from `src` into ~/.awaytap/app.new and check the result."""
     home = registry.awaytap_home()
     new = home / "app.new"
     shutil.rmtree(new, ignore_errors=True)
@@ -320,14 +327,75 @@ def install_from(src: Path, run: Callable[[list], bool] = _run, force: bool = Fa
             else:
                 shutil.copy2(p, new / part)
         if not (new / "bin" / "awaytap").exists() or not (new / "agent" / "awaytap" / "__main__.py").exists():
-            raise UpdateError("the plugin's copy is incomplete. Nothing was changed.")
+            raise UpdateError("the copy is incomplete. Nothing was changed.")
         os.chmod(new / "bin" / "awaytap", 0o755)
     except Exception as e:
         shutil.rmtree(new, ignore_errors=True)
         if isinstance(e, UpdateError):
             raise
-        raise UpdateError(f"couldn't copy the plugin's files ({e}). Nothing was changed.")
-    return _swap_in(new, current, version, run)
+        raise UpdateError(f"couldn't copy the files ({e}). Nothing was changed.")
+    return new
+
+
+# Where the installer links the awaytap command, in this order (same rules as install.sh).
+BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+PROFILE_MARK = "# Added by the Awaytap installer"
+
+
+def link_command(target: Path) -> dict:
+    """Link the awaytap command into the first writable bin folder, as install.sh does.
+
+    /opt/homebrew/bin and /usr/local/bin are on the PATH of a normal Terminal; ~/.local/bin is
+    added to ~/.zprofile. Returns {"link": path, "profile": True when ~/.zprofile was changed}.
+    """
+    home = Path(os.environ.get("HOME") or Path.home())
+    chosen = os.environ.get("AWAYTAP_BIN_DIR", "")
+    if not chosen:
+        chosen = next((d for d in BIN_DIRS if os.path.isdir(d) and os.access(d, os.W_OK)), "")
+    on_path = bool(chosen) and chosen in BIN_DIRS
+    bin_dir = Path(chosen) if chosen else home / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    link = bin_dir / "awaytap"
+    if link.is_symlink() or not link.exists():
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+    changed = False
+    if not on_path and not os.environ.get("AWAYTAP_BIN_DIR"):
+        profile = home / ".zprofile"
+        line = f'export PATH="{bin_dir}:$PATH"'
+        text = profile.read_text(errors="replace") if profile.exists() else ""
+        if line not in text:
+            with profile.open("a") as f:
+                f.write(f"\n{PROFILE_MARK}\n{line}\n")
+            changed = True
+    return {"link": str(link), "profile": changed}
+
+
+def setup_from_app(src: Path, run: Callable[[list], bool] = _run) -> dict:
+    """First launch of the downloaded Awaytap.app: install the copy it carries, link the command.
+
+    `src` is Awaytap.app/Contents/Resources/awaytap (VERSION, agent/, bin/). A Mac without
+    ~/.awaytap/app gets it; an older install is updated (previous one kept for --rollback);
+    a newer or equal one is left alone. Returns {"from", "to", "notes", "fresh", "link", "profile"}.
+    """
+    src = Path(src)
+    version = plugin_version(src)
+    if not version:
+        raise UpdateError(f"no Awaytap copy at {src}.")
+    current = installed_version()
+    if current is None:
+        new = _copy_parts(src)
+        app = app_dir()
+        shutil.rmtree(app, ignore_errors=True)
+        os.rename(new, app)
+        _record(checked_at=time.time(), current=version, latest=version, available=False,
+                updated_at=time.time())
+        result = {"from": None, "to": version, "notes": [], "fresh": True}
+    else:
+        result = install_from(src, run)
+        result["fresh"] = False
+    result.update(link_command(app_dir() / "bin" / "awaytap"))
+    return result
 
 
 def install_from_background(src: Path) -> bool:

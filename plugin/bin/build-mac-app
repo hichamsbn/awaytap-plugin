@@ -1,14 +1,28 @@
 #!/bin/sh
-# Construit build/Awaytap.app (app de la barre de menus) avec swiftc — pas de projet Xcode.
+# Construit Awaytap.app (app de la barre de menus) avec swiftc — pas de projet Xcode.
+#
+#   bin/build-mac-app            build/Awaytap.app, pour ce Mac : ce que fait l'installeur en ligne
+#                                de commande (l'app appelle la commande awaytap de cette copie).
+#   bin/build-mac-app --bundle   build/dmg/Awaytap.app, l'app téléchargeable (DMG) : universelle
+#                                (Apple Silicon + Intel), avec sa propre copie d'Awaytap dans
+#                                Contents/Resources/awaytap (celle de plugin/, faite par
+#                                bin/build-release), installée au premier lancement.
+#
+# Signature (--bundle) : AWAYTAP_SIGN_ID="Developer ID Application: …" signe avec le runtime
+# renforcé ; sans elle, signature ad hoc (l'app marche sur ce Mac, pas téléchargée ailleurs).
 set -e
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
-APP="$ROOT/build/Awaytap.app"
+SWIFT="$ROOT/agent/mac/AwaytapHub.swift"
+FRAMEWORKS="-framework AppKit -framework AVFoundation -framework Carbon -framework CoreBluetooth -framework ServiceManagement"
+USAGE_MIC="Awaytap records your voice only while you hold the shortcut, and transcribes it on this Mac."
+USAGE_BT="Awaytap connects to your wristband to receive your voice and button presses, and to make it vibrate."
 
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
-
-cat > "$APP/Contents/Info.plist" <<EOF
+if [ "${1:-}" != "--bundle" ]; then
+  APP="$ROOT/build/Awaytap.app"
+  rm -rf "$APP"
+  mkdir -p "$APP/Contents/MacOS"
+  cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -21,17 +35,85 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Awaytap records your voice only while you hold the shortcut, and transcribes it on this Mac.</string>
+  <string>$USAGE_MIC</string>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>Awaytap connects to your wristband to receive your voice and button presses, and to make it vibrate.</string>
+  <string>$USAGE_BT</string>
   <key>AwaytapCLI</key><string>$ROOT/bin/awaytap</string>
 </dict>
 </plist>
 EOF
+  # shellcheck disable=SC2086
+  swiftc -O -swift-version 5 $FRAMEWORKS -o "$APP/Contents/MacOS/Awaytap" "$SWIFT"
+  codesign --force --sign - "$APP" >/dev/null 2>&1
+  echo "OK : $APP"
+  exit 0
+fi
 
-swiftc -O -swift-version 5 \
-  -framework AppKit -framework AVFoundation -framework Carbon -framework CoreBluetooth -framework ServiceManagement \
-  -o "$APP/Contents/MacOS/Awaytap" "$ROOT/agent/mac/AwaytapHub.swift"
+# ---------- --bundle : the downloadable app ----------
+COPY="$ROOT/plugin"
+[ -f "$COPY/VERSION" ] && [ -f "$COPY/agent/awaytap/__main__.py" ] && [ -x "$COPY/bin/awaytap" ] \
+  || { echo "plugin/ has no complete copy of Awaytap: run bin/build-release first." >&2; exit 1; }
+VERSION="$(cat "$COPY/VERSION")"
+APP="$ROOT/build/dmg/Awaytap.app"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/awaytap"
 
-codesign --force --sign - "$APP" >/dev/null 2>&1
-echo "OK : $APP"
+# The same files as the release archive, without caches.
+for part in VERSION agent bin; do cp -R "$COPY/$part" "$APP/Contents/Resources/awaytap/"; done
+find "$APP/Contents/Resources/awaytap" \( -name __pycache__ -o -name '*.pyc' -o -name .DS_Store \) -prune -exec rm -rf {} +
+
+ICON_KEY=""
+ICON_PNG="${AWAYTAP_ICON_PNG:-$ROOT/agent/mac/AppIcon.png}"
+if [ -f "$ICON_PNG" ]; then
+  SET="$WORK/AppIcon.iconset"
+  mkdir -p "$SET"
+  for s in 16 32 128 256 512; do
+    sips -z $s $s "$ICON_PNG" --out "$SET/icon_${s}x${s}.png" >/dev/null
+    d=$((s * 2)); sips -z $d $d "$ICON_PNG" --out "$SET/icon_${s}x${s}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$SET" -o "$APP/Contents/Resources/AppIcon.icns"
+  ICON_KEY="<key>CFBundleIconFile</key><string>AppIcon</string>"
+fi
+
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>Awaytap</string>
+  <key>CFBundleIdentifier</key><string>dev.awaytap.hub</string>
+  <key>CFBundleName</key><string>Awaytap</string>
+  <key>CFBundleDisplayName</key><string>Awaytap</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  $ICON_KEY
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>NSHumanReadableCopyright</key><string>© 2026 Awaytap</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>$USAGE_MIC</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>$USAGE_BT</string>
+</dict>
+</plist>
+EOF
+
+for arch in arm64 x86_64; do
+  # shellcheck disable=SC2086
+  swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" $FRAMEWORKS -o "$WORK/Awaytap-$arch" "$SWIFT"
+done
+lipo -create "$WORK/Awaytap-arm64" "$WORK/Awaytap-x86_64" -output "$APP/Contents/MacOS/Awaytap"
+
+if [ -n "${AWAYTAP_SIGN_ID:-}" ]; then
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ROOT/agent/mac/Awaytap.entitlements" --sign "$AWAYTAP_SIGN_ID" "$APP"
+  codesign --verify --strict --verbose=2 "$APP"
+  echo "OK : $APP ($VERSION, signed: $AWAYTAP_SIGN_ID)"
+else
+  codesign --force --sign - "$APP" >/dev/null 2>&1
+  echo "OK : $APP ($VERSION, ad hoc signature: set AWAYTAP_SIGN_ID to sign for download)"
+fi

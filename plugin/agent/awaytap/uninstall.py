@@ -2,7 +2,8 @@
 
 Ce qui est retiré :
   - le pont Apple Watch (LaunchAgent com.awaytap.remote) ;
-  - l'app de la barre de menus (~/Applications/Awaytap.app), après l'avoir quittée ;
+  - l'app de la barre de menus (~/Applications/Awaytap.app, ou /Applications/Awaytap.app
+    si elle vient du DMG), après l'avoir quittée ;
   - le lien `awaytap` dans le PATH (seulement s'il pointe vers Awaytap) ;
   - la ligne PATH ajoutée par l'installeur dans ~/.zprofile ;
   - ~/.awaytap (logiciel, clés, réglages, modèle Whisper), sauf avec --keep-data.
@@ -41,6 +42,9 @@ def plan(keep_data: bool = False) -> list[tuple[str, Path]]:
     app = home / "Applications" / "Awaytap.app"
     if app.exists():
         items.append(("Menu bar app", app))
+    downloaded = Path(os.environ.get("AWAYTAP_APPLICATIONS", "/Applications")) / "Awaytap.app"
+    if _is_ours(downloaded):
+        items.append(("Menu bar app (downloaded)", downloaded))
     for d in BIN_DIRS:
         link = Path(os.path.expanduser(d)) / "awaytap"
         if link.is_symlink() and _points_into(link, data):
@@ -51,6 +55,14 @@ def plan(keep_data: bool = False) -> list[tuple[str, Path]]:
     if not keep_data and data.exists():
         items.append(("Software, keys and settings", data))
     return items
+
+
+def _is_ours(app: Path) -> bool:
+    """True for an Awaytap.app (bundle id dev.awaytap.hub), never for another app of that name."""
+    try:
+        return "<string>dev.awaytap.hub</string>" in (app / "Contents" / "Info.plist").read_text(errors="replace")
+    except OSError:
+        return False
 
 
 def _points_into(link: Path, root: Path) -> bool:
