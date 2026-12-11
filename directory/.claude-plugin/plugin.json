@@ -5,5 +5,10 @@
   "description": "Approve, deny or stop Claude Code from your Apple Watch or iPhone when you're away from your Mac.",
   "author": { "name": "Awaytap", "url": "https://awaytap.com" },
   "homepage": "https://awaytap.com",
-  "keywords": ["apple-watch", "iphone", "approvals", "remote", "mac"]
+  "keywords": ["apple-watch", "iphone", "approvals", "remote", "mac"],
+  "repository": "https://github.com/hichamsbn/awaytap-plugin",
+  "documentationUrl": "https://awaytap.com/install.html",
+  "supportUrl": "https://github.com/hichamsbn/awaytap-plugin/issues",
+  "privacyPolicyUrl": "https://awaytap.com/privacy.html",
+  "termsOfServiceUrl": "https://awaytap.com/terms.html"
 }
