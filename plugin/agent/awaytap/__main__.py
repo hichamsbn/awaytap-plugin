@@ -4,6 +4,7 @@ Start a session:
   awaytap claude [args…]       start Claude Code through Awaytap (with state tracking)
   awaytap codex [args…]        start Codex through Awaytap
   awaytap run -- CMD [args…]   start any tool through Awaytap
+  awaytap try                  practice for one minute with a fake agent (nothing runs)
 
 Control the current session (what the wristband does):
   awaytap send "text"          type the text and press Enter
@@ -106,6 +107,30 @@ def _describe(m: dict) -> str:
     if m.get("state") == "permission" and m.get("pending"):
         label += f" → {m['pending']}"
     return label
+
+
+def cmd_away(off: bool, show: bool) -> int:
+    """Mode absent : les questions de toutes les sessions attendent le poignet jusqu'à ton retour."""
+    from . import away
+    if off:
+        start = away.turn_off()
+        print("Away mode is off." if start else "Away mode was not on.")
+        return 0
+    start = away.since() if show else away.turn_on()
+    if start is None:
+        print("Away mode is off.")
+        return 0
+    print(f"Away mode is on (since {time.strftime('%H:%M', time.localtime(start))}).")
+    live = [m for m in registry.list_live() if not registry.is_outdated(m)]
+    if live:
+        names = ", ".join(f"{os.path.basename(m['cwd'].rstrip('/')) or m['cwd']}: {_describe(m)}" for m in live[:6])
+        print(f"Sessions Awaytap is watching: {len(live)} ({names}).")
+    else:
+        print("Awaytap isn't watching any session yet: a session shows up at its next step.")
+    print("Their permission requests now wait for your Apple Watch or iPhone instead of the screen. "
+          "Away mode ends when you type your next prompt in any session, and that session gets a short "
+          "summary of what happened while you were away.")
+    return 0
 
 
 def cmd_ls() -> int:
@@ -601,6 +626,13 @@ def cmd_update(check_only: bool = False, back: bool = False, source: str = "",
         return _fail(e)
 
 
+def cmd_try() -> int:
+    """Une minute d'entraînement avec un faux agent, dans le lanceur (voir practice.py)."""
+    from . import onboarding
+    os.chdir(onboarding.practice_dir())  # le « projet » affiché partout : awaytap-practice
+    return launcher.run([sys.executable, "-m", "awaytap.practice"], tool="practice")
+
+
 def cmd_doctor() -> int:
     ok = True
 
@@ -704,12 +736,20 @@ def main(argv=None) -> int:
             sys.exit("usage: awaytap run -- CMD [args…]")
         return launcher.run(rest, tool=os.path.basename(rest[0]))
     if argv and argv[0] == "hook":
-        return hook.main()
+        return hook.main(argv[1:])
+    if argv and argv[0] == "attach-serve":  # suivi d'une session vue par le plugin (lancé par le hook)
+        from . import attach
+        sid, claude_sid, pid, cwd = argv[1:5]
+        return attach.serve(sid, claude_sid, int(pid), cwd)
 
     p = argparse.ArgumentParser(prog="awaytap", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("ls", help="live sessions and their state")
+    sub.add_parser("try", help="practice for one minute with a fake agent (nothing runs)")
+    aw = sub.add_parser("away", help="you're leaving: permission requests wait for your wrist until your next prompt")
+    aw.add_argument("--off", action="store_true", help="turn away mode off")
+    aw.add_argument("--status", action="store_true", help="show whether away mode is on, without changing it")
     s = sub.add_parser("send", help="send text to a session")
     s.add_argument("text")
     s.add_argument("--no-submit", action="store_true", help="type the text without pressing Enter")
@@ -788,6 +828,10 @@ def main(argv=None) -> int:
 
     if args.command == "ls":
         return cmd_ls()
+    if args.command == "try":
+        return cmd_try()
+    if args.command == "away":
+        return cmd_away(args.off, args.status)
     if args.command == "send":
         return cmd_send(args.text, args.session, not args.no_submit)
     if args.command in ("approve", "deny", "stop"):

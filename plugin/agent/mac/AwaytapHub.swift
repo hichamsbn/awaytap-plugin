@@ -401,6 +401,10 @@ final class AwaytapHub: NSObject, NSApplicationDelegate {
     private var appServer: Process?
     private let appURL = URL(string: "http://127.0.0.1:47800")!
     private var bandStatus = "Wristband: not connected"
+    /// Le bracelet n'est pas sorti : le Bluetooth reste caché, sauf pour qui développe le prototype
+    /// (`defaults write dev.awaytap.hub bandDeveloper -bool YES`, puis relancer Awaytap).
+    private var bandDeveloper: Bool { UserDefaults.standard.bool(forKey: "bandDeveloper") }
+    private let bandPage = URL(string: "https://awaytap.com/wristband.html")!
     private var bandListening = false
     private var lastBandState: UInt8 = 255
 
@@ -625,9 +629,15 @@ final class AwaytapHub: NSObject, NSApplicationDelegate {
         menu.addItem(privacyItem)
         menu.setSubmenu(privacyMenu, for: privacyItem)
         menu.addItem(.separator())
-        menu.addItem(withTitle: bandStatus, action: nil, keyEquivalent: "")
-        if !band.isConnected {
-            let item = NSMenuItem(title: "Connect the wristband…", action: #selector(connectBand), keyEquivalent: "")
+        if bandDeveloper {
+            menu.addItem(withTitle: bandStatus, action: nil, keyEquivalent: "")
+            if !band.isConnected {
+                let item = NSMenuItem(title: "Connect the wristband…", action: #selector(connectBand), keyEquivalent: "")
+                item.target = self
+                menu.addItem(item)
+            }
+        } else {
+            let item = NSMenuItem(title: "Wristband: coming soon", action: #selector(openBandPage), keyEquivalent: "")
             item.target = self
             menu.addItem(item)
         }
@@ -752,7 +762,10 @@ final class AwaytapHub: NSObject, NSApplicationDelegate {
 
     // MARK: Bracelet
 
+    @objc private func openBandPage() { NSWorkspace.shared.open(bandPage) }
+
     @objc private func connectBand() {
+        guard bandDeveloper else { return openBandPage() }
         bandStatus = "Wristband: searching…"
         menuSignature = ""  // force la reconstruction du menu
         band.start()

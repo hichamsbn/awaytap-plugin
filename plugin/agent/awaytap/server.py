@@ -2,7 +2,7 @@
 
 Lecture seule pour les sessions (l'app ne pilote rien, c'est le rôle du
 bracelet). Écritures : la description de chaque projet, les règles Autopilot
-et l'essai Pro.
+et l'essai Pro. Le bouton « Start practice » ouvre `awaytap try` dans Terminal.
 
 Sécurité locale :
 - écoute uniquement sur 127.0.0.1 ;
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 import time
 from http import HTTPStatus
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
-from . import autopilot, history, plan, recap, registry
+from . import autopilot, history, onboarding, plan, recap, registry
 
 DEFAULT_PORT = 47800
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
@@ -197,6 +198,8 @@ def make_handler(data: Data, port: int):
                 return self._json(overview(data))
             if path == "/api/live":
                 return self._json({"live": live_sessions()})
+            if path == "/api/setup":
+                return self._json({"steps": onboarding.checklist()})
             if path.startswith("/api/projects/"):
                 detail = project_detail(data, unquote(path[len("/api/projects/"):]))
                 return self._json(detail) if detail else self._error(HTTPStatus.NOT_FOUND, "unknown project")
@@ -237,6 +240,13 @@ def make_handler(data: Data, port: int):
                 body = self._body()
                 if path == "/api/pro/trial":
                     return self._json({"plan": plan.start_trial()})
+                if path == "/api/practice":
+                    try:
+                        onboarding.open_practice()
+                    except (OSError, subprocess.SubprocessError):
+                        return self._error(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                           "couldn't open Terminal: run awaytap try in a terminal")
+                    return self._json({"ok": True})
                 if path == "/api/rules":
                     if not plan.pro_active():
                         return self._error(HTTPStatus.PAYMENT_REQUIRED, "Autopilot rules are part of Awaytap Pro")

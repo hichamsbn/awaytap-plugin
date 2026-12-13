@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import autopilot, plan, registry
+from . import autopilot, away, onboarding, plan, registry
 from . import state as st
 
 AGENT_DIR = str(Path(__file__).resolve().parents[1])
@@ -67,7 +67,13 @@ def new_session_id() -> str:
 
 def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None) -> int:
     tool_name = tool
+    practice = tool == "practice"  # `awaytap try` : hors Autopilot (ni règles, ni statistiques)
     session_id = session_id or new_session_id()
+    if tool in ("claude", "codex"):
+        try:
+            onboarding.mark("agent")  # premiers pas de l'app : l'agent passe bien par Awaytap
+        except OSError:
+            pass
     sock_path = str(registry.socket_path(session_id))
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -211,7 +217,7 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
         if open_request is not None and name != "PermissionRequest":
             # Répondue dans le terminal : l'outil a tourné (oui) ou le tour s'est arrêté (non).
             log_request("approve" if name in ("PreToolUse", "PostToolUse") else "deny", "terminal")
-        if name == "PermissionRequest":
+        if name == "PermissionRequest" and not practice:
             tool, detail = str(req.get("tool") or ""), str(req.get("detail") or "")
             rule = None
             if tool and plan.pro_active():
@@ -235,7 +241,7 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
         set_state(new_state, pending_action)
         if (req.get("event") == "PermissionRequest" and req.get("wait")
                 and st.hook_decisions_enabled()
-                and time.time() - last_keyboard > st.keyboard_idle_s()):
+                and (away.active() or time.time() - last_keyboard > st.keyboard_idle_s())):
             # Tu n'es pas au clavier : le hook attend la décision du bracelet.
             meta["decision_via"] = "hook"
             registry.write(meta)

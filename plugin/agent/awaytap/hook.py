@@ -80,15 +80,7 @@ def to_event(payload: dict) -> dict:
     return event
 
 
-def main() -> int:
-    session = os.environ.get("AWAYTAP_SESSION")
-    try:
-        payload = json.loads(sys.stdin.read() or "{}")
-    except ValueError:
-        return 0
-    if not session:
-        return 0
-    event = to_event(payload)
+def _send(session: str, event: dict) -> bytes:
     reply = b""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -104,6 +96,46 @@ def main() -> int:
                 reply += chunk
     except OSError:
         pass  # Awaytap indisponible ou délai dépassé : Claude continue normalement
+    return reply
+
+
+def prompt_context(text: str) -> str:
+    """Sortie de UserPromptSubmit qui ajoute `text` au contexte du prompt."""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                              "additionalContext": text}}, ensure_ascii=False)
+
+
+def main(argv=None) -> int:
+    """`awaytap hook` (sessions lancées par Awaytap) ou `awaytap hook --plugin` (hooks du plugin,
+    pour toutes les autres sessions Claude Code)."""
+    plugin_mode = "--plugin" in (argv or [])
+    session = os.environ.get("AWAYTAP_SESSION")
+    if plugin_mode and session:
+        return 0  # session lancée par `awaytap claude` : ses propres hooks s'en chargent
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    if plugin_mode:
+        from . import attach
+        try:
+            session = attach.ensure(payload)
+        except OSError:
+            session = None
+    if payload.get("hook_event_name") == "UserPromptSubmit":
+        from . import away
+        try:
+            back = away.on_prompt()
+        except OSError:
+            back = None
+        if back:
+            sys.stdout.write(prompt_context(back))
+    if not session:
+        return 0
+    event = to_event(payload)
+    reply = _send(session, event)
     if event.get("wait"):
         try:
             decision = json.loads(reply or b"{}").get("decision")

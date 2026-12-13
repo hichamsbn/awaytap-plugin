@@ -1,4 +1,4 @@
-// Awaytap app: sessions (read only), project descriptions, Autopilot (pro.js) and the weekly recap.
+// Awaytap app: first steps, sessions (read only), project descriptions, Autopilot (pro.js) and the weekly recap.
 const view = document.getElementById("view");
 const STATE = {
   starting: "starting", idle: "waiting for your prompt", working: "working",
@@ -25,7 +25,7 @@ const api = async (path, opts) => {
 function liveCard(items, emptyText) {
   if (!items.length) {
     return `<div class="card live"><div><p class="label">Live session</p>
-      <h2>No session</h2><p class="muted">Run <code>awaytap claude</code> in a terminal.</p></div>
+      <h2>No session</h2><p class="muted">Run <code>awaytap claude</code> in a terminal, or <code>awaytap try</code> to practice.</p></div>
       <span class="badge">offline</span></div>`;
   }
   const s = items[0];
@@ -47,8 +47,46 @@ function modelsBlock(models) {
   }).join("");
 }
 
+// First steps: shown until the practice run, an agent started through Awaytap and the Watch are done.
+function setupCard(steps) {
+  if (!steps.length || steps.filter((s) => !s.optional).every((s) => s.done)) return "";
+  const done = steps.filter((s) => s.done).length;
+  const action = (s) => {
+    if (s.done) return "";
+    if (s.id === "practice") {
+      return `<div class="step-do"><button class="primary" id="practice" type="button">Start practice</button>
+        <span class="muted" id="practice-msg" role="status">Opens Terminal. Or run <code>awaytap try</code>.</span></div>`;
+    }
+    return `<div class="step-do"><code>${esc(s.command)}</code>${s.link
+      ? ` <a href="${esc(s.link)}" target="_blank" rel="noopener">Guide</a>` : ""}</div>`;
+  };
+  return `<section class="card setup" aria-labelledby="setup-h">
+    <div class="live"><h2 id="setup-h">Get set up</h2><span class="muted">${done} of ${steps.length} done</span></div>
+    <ol class="steps">${steps.map((s) => `<li class="${s.done ? "done" : ""}">
+      <span class="tick" aria-hidden="true"></span>
+      <div><b>${esc(s.title)}</b><span class="sr">${s.done ? " (done)" : ""}</span>${s.optional ? ` <span class="opt">optional</span>` : ""}
+        <span class="desc">${esc(s.detail)}</span>${action(s)}</div></li>`).join("")}</ol>
+  </section>`;
+}
+
+function bindPractice() {
+  const btn = document.getElementById("practice");
+  if (!btn) return;
+  btn.onclick = async () => {
+    const msg = document.getElementById("practice-msg");
+    btn.disabled = true;
+    try {
+      await api("/api/practice", { method: "POST", headers: { "Content-Type": "application/json", "X-Awaytap": "1" }, body: "{}" });
+      msg.textContent = "Terminal is opening. Follow the three steps there.";
+    } catch (e) {
+      msg.textContent = "Couldn't open Terminal. Run awaytap try in a terminal.";
+      btn.disabled = false;
+    }
+  };
+}
+
 async function renderHome() {
-  const data = await api("/api/overview");
+  const [data, setup] = await Promise.all([api("/api/overview"), api("/api/setup").catch(() => ({ steps: [] }))]);
   overviewCache = data;
   live = data.live;
   const s = data.summary;
@@ -57,6 +95,7 @@ async function renderHome() {
       Claude session running outside Awaytap in <b>${esc(u.project)}</b>: your Watch can't control it.
       Restart it with <code>awaytap claude --continue</code>.</div>`).join("");
   view.innerHTML = `
+    ${setupCard(setup.steps || [])}
     <section id="live">${liveCard(live)}</section>
     ${unmanaged ? `<section>${unmanaged}</section>` : ""}
     <section class="card">
@@ -77,6 +116,7 @@ async function renderHome() {
         </div>
       </div>
     </section>`;
+  bindPractice();
 }
 
 async function renderProject(name) {
@@ -143,10 +183,14 @@ async function route() {
 }
 
 // Temps réel : l'état des sessions arrive par Server-Sent Events.
+let practicing = false;
 function connectLive() {
   const es = new EventSource("/api/events");
   es.addEventListener("live", (ev) => {
     live = JSON.parse(ev.data);
+    const nowPracticing = live.some((s) => s.tool === "practice");
+    if (practicing && !nowPracticing && (!location.hash || location.hash === "#/")) route();  // practice done: refresh the steps
+    practicing = nowPracticing;
     const box = document.getElementById("live");
     if (!box) return;
     const m = location.hash.match(/^#\/projet\/(.+)$/);

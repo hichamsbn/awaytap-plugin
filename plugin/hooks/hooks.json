@@ -1,5 +1,5 @@
 {
-  "description": "Keeps the Awaytap install on this Mac (~/.awaytap/app) at the plugin's version. Returns at once and prints nothing; the copy runs in the background.",
+  "description": "Keeps the Awaytap install on this Mac up to date, and lets every Claude Code session reach your Apple Watch or iPhone: each session reports its state to Awaytap, and a permission request waits for your wrist while you're away from the Mac. Sessions started with `awaytap claude` are left to their own hooks.",
   "hooks": {
     "SessionStart": [
       {
@@ -9,6 +9,91 @@
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" update --from \"${CLAUDE_PLUGIN_ROOT}\" --background",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" hook --plugin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" hook --plugin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" hook --plugin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" hook --plugin",
+            "timeout": 600
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" hook --plugin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" hook --plugin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" hook --plugin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" hook --plugin",
+            "timeout": 5
           }
         ]
       }
