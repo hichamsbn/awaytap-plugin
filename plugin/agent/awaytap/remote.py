@@ -153,6 +153,13 @@ def wrist_extras() -> dict:
         out["night"] = _night_line()
     except OSError:
         pass
+    try:
+        from . import quiet
+        why = quiet.reason()
+        out["quiet"] = why["text"] if why else ""
+        out["focus_today"] = quiet.focus_minutes_today()
+    except OSError:
+        pass
     return out
 
 

@@ -531,6 +531,8 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
                 send_next()
             if (nd := night.next_due()) is not None and nd <= time.time():
                 start_night()
+            if not practice:
+                quiet.tick()  # une session de concentration finie : bilan en notification
             if recheck and time.monotonic() >= recheck[0]:
                 recheck.clear()
                 if meta["state"] == st.IDLE:

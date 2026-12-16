@@ -298,6 +298,19 @@ def cmd_quiet(args) -> int:
         if not v.isdigit() or not 1 <= int(v) <= 240:
             print("Minutes between 1 and 240, e.g. awaytap quiet escalate 10"); return 1
         quiet.save(escalate_min=int(v))
+    elif a in ("calendar", "health"):
+        if v not in ("on", "off"):
+            print(f"awaytap quiet {a} on|off"); return 1
+        quiet.save(**{a: v == "on"})
+        from . import context
+        context.clear_cache()
+        if v == "on":
+            if a == "calendar":
+                print("Calendar: the wrist stays quiet during a timed event. Only the time left is read, never a title or a guest.")
+                print("  macOS asks once to let your terminal control Calendar: say OK.")
+            else:
+                print("Health: the wrist stays quiet during a Sleep or Workout Focus (your iPhone and Watch share them with the Mac).")
+                print("  No Health data is read, only which Focus is on. It needs Full Disk Access for your terminal.")
     elif a == "imessage":
         if v not in ("on", "off"):
             print("awaytap quiet imessage on|off"); return 1
@@ -308,10 +321,47 @@ def cmd_quiet(args) -> int:
     now = time.time()
     end = quiet.ends_at(now, cfg)
     from . import resume
-    print("Do not disturb: " + (f"on until {resume.clock(end)}" if end else "off right now"))
+    why = quiet.reason(now, cfg)
+    print("Do not disturb: " + ((f"on until {resume.clock(end)}" if end else "on") + f" ({why['text']})" if why else "off right now"))
+    from . import context
+    print("  Calendar: " + ("on" if cfg["calendar"] else "off (awaytap quiet calendar on)")
+          + (f", not readable: {context.last_error['calendar']}" if cfg["calendar"] and "calendar" in context.last_error else ""))
+    print("  Health (Sleep and Workout Focus): " + ("on" if cfg["health"] else "off (awaytap quiet health on)")
+          + (f", not readable: {context.last_error['focus']}" if cfg["health"] and "focus" in context.last_error else ""))
     print(f"  Quiet hours: {cfg['from']}-{cfg['to']}" if cfg["from"] else "  Quiet hours: none (awaytap quiet hours 22:00-08:00)")
     print(f"  A request still waiting after {cfg['escalate_min']} min buzzes anyway"
           + (", and you get an iMessage." if cfg["imessage"] else ". iMessage escalation: off (awaytap quiet imessage on)"))
+    return 0
+
+
+def cmd_focus(args) -> int:
+    """Concentration : le poignet se tait N minutes, puis un bilan."""
+    from . import quiet, resume
+    v = (args.value or "").strip().lower()
+    now = time.time()
+    if v in ("off", "stop", "end"):
+        r = quiet.end_focus(now, early=True)
+        print(quiet.focus_summary(r) if r else "No focus session is running.")
+        return 0
+    if v:
+        secs = quiet.parse_duration(v)
+        if not secs:
+            print("Duration like 25m, 50m or 1h30 (at most 24h), or `awaytap focus off`."); return 1
+        quiet.start_focus(int(secs // 60), now)
+        print(f"✓ Focus for {int(secs // 60)} min, until {resume.clock(now + secs)}. Your wrist only buzzes for a request that waits more than "
+              f"{quiet.settings()['escalate_min']} min. A summary comes at the end.")
+        return 0
+    cfg = quiet.settings()
+    if cfg["focus_since"] and not (cfg["focus_until"] and cfg["focus_until"] > now):
+        r = quiet.end_focus(now)  # finished while nothing was running to say so
+        if r:
+            print(quiet.focus_summary(r))
+        cfg = quiet.settings()
+    if cfg["focus_until"] and cfg["focus_until"] > now:
+        print(f"Focus until {resume.clock(cfg['focus_until'])} ({int((cfg['focus_until'] - now) // 60) + 1} min left).")
+    else:
+        print("No focus session. Start one: awaytap focus 50m")
+    print(f"Focus today: {quiet.focus_minutes_today(now)} min")
     return 0
 
 
@@ -1075,9 +1125,11 @@ def main(argv=None) -> int:
     qu.add_argument("text", nargs="?", default="")
     qu.add_argument("-s", "--session", default=None)
     qt = sub.add_parser("quiet", help="do not disturb: quiet hours, a pause, escalation after N minutes")
-    qt.add_argument("action", nargs="?", choices=("show", "on", "off", "hours", "escalate", "imessage"), default="show")
+    qt.add_argument("action", nargs="?", choices=("show", "on", "off", "hours", "escalate", "imessage", "calendar", "health"), default="show")
     qt.add_argument("value", nargs="?", default="")
     qt.add_argument("--for", dest="for_", default="", help="with `on`: how long, e.g. 90m or 2h (default 1h)")
+    fc = sub.add_parser("focus", help="focus session: quiet for N minutes, then a short summary")
+    fc.add_argument("value", nargs="?", default="", help="how long (25m, 1h30), or `off` to stop; nothing shows the state")
     lp = sub.add_parser("loop", help="prompt loops (Pro): prompts you repeat, saved once, run with one word")
     lp.add_argument("action", nargs="?", choices=("list", "new", "run", "stop", "rm"), default="list")
     lp.add_argument("name", nargs="?", default="")
@@ -1162,6 +1214,8 @@ def main(argv=None) -> int:
         return 0
     if args.command == "quiet":
         return cmd_quiet(args)
+    if args.command == "focus":
+        return cmd_focus(args)
     if args.command == "usage":
         from . import usage
         print(usage.describe())
