@@ -5,6 +5,7 @@
   idle        Claude attend ton prompt
   working     Claude travaille
   permission  Claude attend que tu valides une action (outil + commande dans `pending`)
+  limited     limite d'usage atteinte : attend sa réouverture (resume.py), puis reprend seul (Pro)
   ended       session terminée
 
 Les hooks sont envoyés par `awaytap hook` (voir hook.py), configurés pour la
@@ -18,6 +19,7 @@ import os
 from typing import Optional, Tuple
 
 STARTING, IDLE, WORKING, PERMISSION, ENDED = "starting", "idle", "working", "permission", "ended"
+LIMITED = "limited"
 
 # Actions autorisées et état requis. Rien d'autre n'est accepté.
 ACTIONS = {
@@ -91,7 +93,7 @@ def apply_event(state: str, event: dict) -> Tuple[str, Optional[str]]:
         return WORKING, None
     if name == "PermissionRequest":
         return PERMISSION, event.get("summary") or "action"
-    if name in ("Stop", "Interrupt"):  # Interrupt : propre à Codex (Échap pendant un tour)
+    if name in ("Stop", "StopFailure", "Interrupt"):  # Interrupt : propre à Codex (Échap pendant un tour)
         return IDLE, None
     if name == "SessionEnd":
         return ENDED, None
@@ -108,7 +110,7 @@ def check_action(action: str, state: str) -> Optional[str]:
         return f"unknown action: {action} (allowed: {', '.join(ACTIONS)})"
     if state not in ACTIONS[action]:
         labels = {IDLE: "is waiting for your prompt", WORKING: "is working", PERMISSION: "is waiting for a permission",
-                  STARTING: "is starting", ENDED: "has ended"}
+                  STARTING: "is starting", ENDED: "has ended", LIMITED: "is at its usage limit"}
         return f"can't {action}: the session {labels.get(state, state)}"
     return None
 

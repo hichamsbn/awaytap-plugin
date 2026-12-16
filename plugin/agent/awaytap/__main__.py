@@ -41,12 +41,14 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import history, hook, inject, launcher, registry, transcribe
+from . import history, hook, inject, launcher, outcomes, registry, transcribe
 
 STATE_LABELS = {
     "starting": "starting",
@@ -80,11 +82,25 @@ def find_claude() -> str:
     sys.exit("awaytap: Claude Code not found. Install it or set AWAYTAP_CLAUDE_BIN.")
 
 
+def claude_version(binary: str):
+    """(2, 1, 332) pour `claude --version`, ou None si on ne peut pas le savoir (délai de 3 s)."""
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", out)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
 def claude_argv(user_args) -> list:
     """`claude` + hooks Awaytap pour cette session seulement (--settings, rien de global)."""
     hook_cmd = f'"{sys.executable}" -m awaytap hook'
-    settings = json.dumps(hook.claude_settings(hook_cmd))
-    return [find_claude(), "--settings", settings, *user_args]
+    binary = find_claude()
+    version = claude_version(binary)
+    settings = json.dumps(hook.claude_settings(
+        hook_cmd, stop_failure=bool(version and version >= hook.STOP_FAILURE_MIN_VERSION),
+        statusline=f'"{sys.executable}" -m awaytap statusline'))
+    return [binary, "--settings", settings, *user_args]
 
 
 def find_codex() -> str:
@@ -106,7 +122,218 @@ def _describe(m: dict) -> str:
     label = STATE_LABELS.get(m.get("state"), m.get("state") or "?")
     if m.get("state") == "permission" and m.get("pending"):
         label += f" → {m['pending']}"
+    if m.get("state") == "limited" and isinstance(m.get("limit"), dict):
+        from . import resume
+        lim = m["limit"]
+        label = f"usage limit, resets {resume.clock(lim['resets_at'])}"
+        if lim.get("resume_at"):
+            label += f", resumes on its own at {resume.clock(lim['resume_at'])}"
     return label
+
+
+def cmd_queue(action: str, text: str, session) -> int:
+    """File de tâches (Pro) : ajoutées une à une, envoyées à la fin de chaque tour."""
+    try:
+        res = inject.queue({"add": "add", "clear": "clear"}.get(action, "list"), text, session)
+    except inject.InjectError as e:
+        return _fail(e)
+    q = res.get("queue") or []
+    if action == "add":
+        print(f"✓ Queued ({len(q)} in line). Sent when the current task is done.")
+        if res.get("waits_for_turn_end"):
+            print("  (This session has no terminal Awaytap can type in: the next prompt goes out as the turn ends.)")
+    elif action == "clear":
+        print("✓ Queue cleared.")
+    if q:
+        for i, t in enumerate(q, 1):
+            print(f"  {i}. {t[:100]}")
+    elif action != "clear":
+        print("The queue is empty. Add a task: awaytap queue add \"run the tests and fix what fails\"")
+    return 0
+
+
+def cmd_alias(action: str) -> int:
+    """`claude` et `codex` passent par Awaytap sans changer d'habitude (shellalias.py)."""
+    from . import shellalias
+    files = shellalias.rc_files()
+    if action == "on":
+        for f in files:
+            print(f"✓ Added to {f}" if shellalias.turn_on(f) else f"  Already on in {f}")
+        print("\nOpen a new terminal tab (or run: source ~/.zshrc). From then on `claude` and `codex` start through Awaytap.")
+        print("Undo any time: awaytap alias off")
+    elif action == "off":
+        for f in files:
+            print(f"✓ Removed from {f}" if shellalias.turn_off(f) else f"  Not set in {f}")
+    else:
+        on = [f for f in files if shellalias.is_on(f)]
+        print("On: typing `claude` or `codex` starts it through Awaytap." if on
+              else "Off. Turn it on: awaytap alias on  (then `claude` starts through Awaytap)")
+    return 0
+
+
+def cmd_loop(args) -> int:
+    """Boucles de prompts (Pro) : enregistrées une fois, lancées d'un mot, depuis le Mac ou le poignet."""
+    from . import loops, plan
+    a = args.action
+    try:
+        if a == "new":
+            if not args.name or not args.prompts:
+                print('awaytap loop new <name> "first prompt" "second prompt" … [--rounds N]'); return 1
+            loop = loops.save(args.name, args.prompts, args.rounds or 1)
+            print(f"✓ Loop {loops.clean_name(args.name)} saved: {len(loop['prompts'])} prompts, "
+                  f"{loop['rounds']} round{'s' if loop['rounds'] > 1 else ''}.")
+            print(f"  Run it: awaytap loop run {loops.clean_name(args.name)}   or dictate \"loop {loops.clean_name(args.name)}\" on the Watch")
+            return 0
+        if a == "rm":
+            if not args.name:
+                print("awaytap loop rm <name>"); return 1
+            print("✓ Removed." if loops.remove(args.name) else "No loop by that name."); return 0
+        if a == "run":
+            if not args.name:
+                print("awaytap loop run <name> [--rounds N]"); return 1
+            if not plan.pro_active():
+                print("Loops are part of Awaytap Pro. Try it free for 14 days: awaytap pro trial"); return 1
+            n = loops.start(args.name, args.session, args.rounds)
+            if loops.last_waits_for_turn_end:
+                print(f"✓ Loop {loops.clean_name(args.name)} queued: {n} prompts.")
+                print("  This session wasn't started with `awaytap claude` (plugin, desktop app, VS Code):")
+                print("  the prompts go out as each turn ends, so the first one starts when your current turn finishes.")
+            else:
+                print(f"✓ Loop {loops.clean_name(args.name)} started: {n} prompts, each sent when the previous one is done.")
+            print("  Stop it: awaytap loop stop (or Stop on the Watch)")
+            return 0
+        if a == "stop":
+            inject.queue("clear", "", args.session)
+            print("✓ Loop stopped: nothing more will be sent. The current prompt finishes."); return 0
+    except loops.LoopError as e:
+        print(f"awaytap: {e}"); return 1
+    except inject.InjectError as e:
+        return _fail(e)
+    mine = loops.load()
+    shown = mine or loops.STARTER
+    if not mine:
+        print("No loop of yours yet. Here is one to start from (awaytap loop run polish saves it):\n")
+    for name, loop in sorted(shown.items()):
+        rounds = f" × {loop['rounds']}" if loop["rounds"] > 1 else ""
+        print(f"{name}{rounds}")
+        for i, p in enumerate(loop["prompts"], 1):
+            print(f"  {i}. {p[:100]}")
+    print('\nNew loop: awaytap loop new <name> "prompt 1" "prompt 2" … [--rounds N]')
+    return 0
+
+
+def cmd_night(args) -> int:
+    """Night shift (Pro): une boucle planifiée pour cette nuit, le rapport au réveil."""
+    from . import loops, night, plan
+    a = args.action
+    try:
+        if a == "add":
+            if not args.name:
+                print("awaytap night add <loop> --at 02:00 [--every-night]"); return 1
+            if not plan.pro_active():
+                print("Night shift is part of Awaytap Pro. Try it free for 14 days: awaytap pro trial"); return 1
+            job = night.add(args.name, args.at, args.every_night)
+            when = "now" if args.at == "now" else f"at {args.at}"
+            print(f"✓ Night shift planned: {job['loop']} {when} ({job['total']} prompts"
+                  f"{', every night' if job['repeat'] else ''}).")
+            live = [m for m in registry.list_live() if not registry.is_outdated(m)]
+            if any(not m.get("attached") for m in live):
+                print("  It starts by itself at that time in your open session. Keep the Mac plugged in: Awaytap keeps it awake.")
+                print("  If your usage limit is reached, auto-resume carries on when it resets.")
+            elif live:
+                print("  Your open session wasn't started through Awaytap, so the shift begins at the end of the first")
+                print("  turn after that time. To start by itself and resume after a usage limit, start Claude Code")
+                print("  through Awaytap: awaytap alias on (once), then open a new terminal and type claude.")
+            else:
+                print("  No session is open. Start one through Awaytap and leave it open: awaytap claude in the project")
+                print("  (or run awaytap alias on once, so that typing claude does it). Keep the Mac plugged in.")
+            return 0
+        if a == "rm":
+            print("✓ Removed." if night.remove(args.name) else "No shift with that id (see awaytap night)."); return 0
+    except loops.LoopError as e:
+        print(f"awaytap: {e}"); return 1
+    print(night.describe())
+    return 0
+
+
+def cmd_budget(value_arg: str) -> int:
+    from . import value
+    v = (value_arg or "").strip().lstrip("$").lower()
+    if v in ("off", "none", "0"):
+        value.set_budget(None); print("✓ Budget removed.")
+    elif v:
+        try:
+            amount = float(v)
+            if not 0 < amount <= 100000:
+                raise ValueError
+        except ValueError:
+            print("awaytap budget 25   (dollars a day, at API prices)   or   awaytap budget off"); return 1
+        value.set_budget(amount)
+        print(f"✓ Daily budget {value.money(amount)}: loops, the queue and night shifts pause when it is reached.")
+    b = value.budget()
+    print(f"Today: {value.money(value.today_cost())} at API prices" + (f" (budget {value.money(b)})" if b else ""))
+    return 0
+
+
+def cmd_quiet(args) -> int:
+    """Ne pas déranger : heures calmes, pause manuelle, escalade."""
+    from . import quiet
+    a, v = args.action, (args.value or "").strip()
+    if a == "on":
+        secs = quiet.parse_duration(args.for_ or "1h") if args.for_ else 3600.0
+        if not secs:
+            print("Duration like 45m, 2h or 1h30 (at most 24h)."); return 1
+        quiet.save(until=time.time() + secs)
+    elif a == "off":
+        quiet.save(until=None)
+    elif a == "hours":
+        if v in ("off", "none", ""):
+            quiet.save(**{"from": None, "to": None})
+        else:
+            h = quiet.parse_hours(v)
+            if not h:
+                print("Hours like 22:00-08:00."); return 1
+            quiet.save(**{"from": h[0], "to": h[1]})
+    elif a == "escalate":
+        if not v.isdigit() or not 1 <= int(v) <= 240:
+            print("Minutes between 1 and 240, e.g. awaytap quiet escalate 10"); return 1
+        quiet.save(escalate_min=int(v))
+    elif a == "imessage":
+        if v not in ("on", "off"):
+            print("awaytap quiet imessage on|off"); return 1
+        if v == "on" and not quiet.imessage_sender():
+            print("First set your number with `awaytap messages enable` (it finds your own number or Apple ID)."); return 1
+        quiet.save(imessage=v == "on")
+    cfg = quiet.settings()
+    now = time.time()
+    end = quiet.ends_at(now, cfg)
+    from . import resume
+    print("Do not disturb: " + (f"on until {resume.clock(end)}" if end else "off right now"))
+    print(f"  Quiet hours: {cfg['from']}-{cfg['to']}" if cfg["from"] else "  Quiet hours: none (awaytap quiet hours 22:00-08:00)")
+    print(f"  A request still waiting after {cfg['escalate_min']} min buzzes anyway"
+          + (", and you get an iMessage." if cfg["imessage"] else ". iMessage escalation: off (awaytap quiet imessage on)"))
+    return 0
+
+
+def cmd_resume(action: str, text: str) -> int:
+    """Reprise auto après une limite d'usage (Pro) : on, off, ou le texte tapé."""
+    from . import plan, resume
+    if action == "on":
+        resume.save(enabled=True)
+    elif action == "off":
+        resume.save(enabled=False)
+    elif action == "text":
+        if not text.strip():
+            print("Give the text to type, e.g. awaytap resume text \"continue where you left off\"")
+            return 1
+        resume.save(text=text)
+    cur = resume.settings()
+    pro = plan.pro_active()
+    print(f"Auto-resume after a usage limit: {'on' if cur['enabled'] else 'off'}"
+          + ("" if pro else " (needs Awaytap Pro: awaytap pro trial)"))
+    print(f"  Typed once the limit resets: \"{cur['text']}\"")
+    print("  Only in sessions started with `awaytap claude`. If you type first, it doesn't.")
+    return 0
 
 
 def cmd_away(off: bool, show: bool) -> int:
@@ -193,11 +420,14 @@ def _hours(seconds: float) -> str:
 def cmd_history(as_json: bool, limit: int) -> int:
     sessions = history.load_sessions()
     summary = history.summarize(sessions)
+    week = outcomes.summarize(outcomes.daily_counts(days=7))
     if as_json:
-        print(json.dumps({"summary": summary, "sessions": sessions[:limit]}, ensure_ascii=False))
+        print(json.dumps({"summary": summary, "outcomes_7d": week, "sessions": sessions[:limit]}, ensure_ascii=False))
         return 0
     print(f"{summary['sessions']} sessions · {_hours(summary['active_s'])} active · "
           f"{summary['prompts']} prompts · current project: {summary['current_project']}\n")
+    print("Last 7 days: " + " · ".join(f"{week[k]} {k}" for k in outcomes.KINDS if week[k]) + "\n"
+          if any(week.values()) else "Last 7 days: no outcomes recorded yet.\n")
     print("Favourite models:")
     total = sum(m["messages"] for m in summary["favorite_models"]) or 1
     for m in summary["favorite_models"][:5]:
@@ -309,31 +539,57 @@ def cmd_cloud(args) -> int:
         print("This Mac is no longer connected (local key deleted)." if cloud.unlink() else "This Mac wasn't connected.")
         print("To remove it from your account too: dashboard › Devices.")
         return 0
-    if args.command == "link":
-        if cloud.load_credentials():
-            print("This Mac is already connected. Run `awaytap unlink` to start over.")
+    if args.command in ("link", "connect"):
+        already = cloud.load_credentials()
+        if args.command == "link" and already:
+            print("This Mac is already connected. Run `awaytap connect` to choose which Claude and Codex")
+            print("accounts it syncs, or `awaytap unlink` to start over.")
             return 0
+        client = getattr(args, "client", "cli") or "cli"
+        app = {"claude_code": "Claude Code", "codex": "Codex"}.get(client, "this Mac")
+        found = cloud.accounts.discover()
 
         def show(code: str, ttl: float) -> None:
-            url = cloud.pair_url(code)
+            url = cloud.connect_url(code)
             opened = not args.no_browser and _open_browser(url)
-            print(f"\n  Pairing code: {code}   (valid for {int(ttl // 60)} min)\n")
+            print(f"\n  Code: {code}   (valid for {int(ttl // 60)} min)\n")
+            if found:
+                print("  Accounts found on this Mac:")
+                for a in found:
+                    print(f"    · {cloud.accounts.APPS[a['app']]}  {a.get('email') or a['key'].split(':', 1)[1]}")
+                print()
             if opened:
-                print("  Your browser is open on the dashboard: sign in if asked, then click Connect.")
+                print(f"  Your browser is open on Awaytap: sign in if asked, then click Yes to connect {app}.")
             else:
                 print(f"  Open {url}")
-                print("  and click Connect (or type the code in Dashboard › Macs).")
-            print("  Only metadata is sent: project, durations, models, tokens.\n")
-            print("  Waiting for confirmation…", flush=True)
+                print(f"  and click Yes to connect {app}.")
+            print("  Only metadata is sent: project, durations, models, tokens, and the account email.\n")
+            print("  Waiting for your answer…", flush=True)
 
         try:
-            creds = cloud.link(show)
+            res = cloud.connect(show, client=client)
         except cloud.CloudError as e:
             return _fail(e)
+        creds = res["creds"]
+        if res["accounts"] is not None:
+            names = [f"{cloud.accounts.APPS[a['app']]} ({a.get('email') or a['key'].split(':', 1)[1]})"
+                     for a in res["accounts"]]
+            print("✓ Connected accounts: " + (", ".join(names) if names else "none (nothing will sync)"))
+        if res["status"] == "approved":
+            print("  First sync with the new accounts…")
+            try:
+                n = cloud.sync_once(creds, full=True)
+                print(f"✓ {n} session(s) synced.")
+            except cloud.CloudError as e:
+                return _fail(e)
+            return 0
         print(f"✓ \"{creds['device_name']}\" is connected to your account. First sync…")
         if cloud.install_sync_agent():
             print("  Sync now runs in the background and starts with your Mac, even when the menu bar app is closed.")
         args.watch = False
+        offer_watch = sys.stdin.isatty() and sys.stdout.isatty() and not os.environ.get("AWAYTAP_NO_NOTIFY")
+    else:
+        offer_watch = False
     try:
         if args.command == "sync" and args.watch:
             cloud.watch()  # attend tout seul que ce Mac soit relié
@@ -344,6 +600,14 @@ def cmd_cloud(args) -> int:
             return 1
         n = cloud.sync_once(creds, full=True)
         print(f"✓ {n} session(s) synced.")
+        if offer_watch:
+            try:
+                reply = input("\nSet up the Apple Watch now? It creates the key for the 3 shortcuts and copies it. [Y/n] ").strip().lower()
+            except EOFError:
+                reply = "n"
+            if reply in ("", "y", "yes", "o", "oui"):
+                return cmd_watch_shortcuts()
+            print("  Later: awaytap watch --shortcuts")
         return 0
     except cloud.CloudError as e:
         return _fail(e)
@@ -761,6 +1025,10 @@ def main(argv=None) -> int:
     stt.add_argument("--json", action="store_true")
     lk = sub.add_parser("link", help="connect this Mac to your Awaytap account (metadata sync)")
     lk.add_argument("--no-browser", action="store_true", help="only print the code and the link")
+    cn = sub.add_parser("connect", help="connect this Mac and choose its Claude and Codex accounts (opens Awaytap)")
+    cn.add_argument("--no-browser", action="store_true", help="only print the code and the link")
+    cn.add_argument("--client", choices=("claude_code", "codex", "cli"), default="cli",
+                    help="the app asking, shown on the consent page")
     sub.add_parser("unlink", help="delete this Mac's local key (sync stops)")
     pv = sub.add_parser("privacy", help="private projects: exclude from sync or hide names")
     pv.add_argument("action", nargs="?", choices=("show", "exclude", "include", "mask"), default="show")
@@ -802,6 +1070,36 @@ def main(argv=None) -> int:
     ru.add_argument("--json", action="store_true")
     pr = sub.add_parser("pro", help="your plan; start the 14-day Pro trial")
     pr.add_argument("action", nargs="?", choices=("status", "trial"), default="status")
+    qu = sub.add_parser("queue", help="task queue (Pro): tasks sent one by one, each when the previous is done")
+    qu.add_argument("action", nargs="?", choices=("list", "add", "clear"), default="list")
+    qu.add_argument("text", nargs="?", default="")
+    qu.add_argument("-s", "--session", default=None)
+    qt = sub.add_parser("quiet", help="do not disturb: quiet hours, a pause, escalation after N minutes")
+    qt.add_argument("action", nargs="?", choices=("show", "on", "off", "hours", "escalate", "imessage"), default="show")
+    qt.add_argument("value", nargs="?", default="")
+    qt.add_argument("--for", dest="for_", default="", help="with `on`: how long, e.g. 90m or 2h (default 1h)")
+    lp = sub.add_parser("loop", help="prompt loops (Pro): prompts you repeat, saved once, run with one word")
+    lp.add_argument("action", nargs="?", choices=("list", "new", "run", "stop", "rm"), default="list")
+    lp.add_argument("name", nargs="?", default="")
+    lp.add_argument("prompts", nargs="*")
+    lp.add_argument("--rounds", type=int, default=None, help="how many times to go through the prompts (1-10)")
+    lp.add_argument("-s", "--session", default=None)
+    ng = sub.add_parser("night", help="night shift (Pro): plan a loop for tonight, read the report in the morning")
+    ng.add_argument("action", nargs="?", choices=("show", "add", "rm"), default="show")
+    ng.add_argument("name", nargs="?", default="", help="loop name (add) or shift id (rm)")
+    ng.add_argument("--at", default="02:00", help="start time, e.g. 02:00 (or `now`)")
+    ng.add_argument("--every-night", action="store_true", help="plan it again each night")
+    sub.add_parser("value", help="what your tokens would cost at API prices (an estimate)")
+    bd = sub.add_parser("budget", help="daily budget at API prices: loops and night shifts pause when reached")
+    bd.add_argument("amount", nargs="?", default="")
+    al = sub.add_parser("alias", help="make `claude` and `codex` start through Awaytap, no new habit to learn")
+    al.add_argument("action", nargs="?", choices=("status", "on", "off"), default="status")
+    sub.add_parser("tokens", help="tokens spent today, this week, this month: every session and account")
+    sub.add_parser("usage", help="limit radar: how much of your Claude 5-hour and weekly windows is used")
+    sub.add_parser("statusline")  # status line of `awaytap claude` sessions (usage.py)
+    rs = sub.add_parser("resume", help="auto-resume after a usage limit (Pro): on, off, or the text typed")
+    rs.add_argument("action", nargs="?", choices=("show", "on", "off", "text"), default="show")
+    rs.add_argument("text", nargs="?", default="", help="with `text`: what to type once the limit resets")
     rc = sub.add_parser("recap", help="your week with your agent, as a card to share")
     rc.add_argument("--out", default="", help="where to write the SVG (default: Desktop)")
     t = sub.add_parser("transcribe", help="transcribe a WAV file (JSON output)")
@@ -844,9 +1142,39 @@ def main(argv=None) -> int:
         return cmd_rules(args.action, args.value, args.json)
     if args.command == "pro":
         return cmd_pro(args.action)
+    if args.command == "queue":
+        return cmd_queue(args.action, args.text, args.session)
+    if args.command == "loop":
+        return cmd_loop(args)
+    if args.command == "night":
+        return cmd_night(args)
+    if args.command == "value":
+        from . import value
+        print(value.describe())
+        return 0
+    if args.command == "budget":
+        return cmd_budget(args.amount)
+    if args.command == "alias":
+        return cmd_alias(args.action)
+    if args.command == "tokens":
+        from . import tokens
+        print(tokens.describe())
+        return 0
+    if args.command == "quiet":
+        return cmd_quiet(args)
+    if args.command == "usage":
+        from . import usage
+        print(usage.describe())
+        return 0
+    if args.command == "statusline":
+        from . import usage
+        sys.stdout.write(usage.statusline_main(sys.stdin.read()))
+        return 0
+    if args.command == "resume":
+        return cmd_resume(args.action, args.text)
     if args.command == "recap":
         return cmd_recap(args.out)
-    if args.command in ("link", "unlink", "sync"):
+    if args.command in ("link", "connect", "unlink", "sync"):
         return cmd_cloud(args)
     if args.command == "privacy":
         return cmd_privacy(args)

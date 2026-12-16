@@ -23,18 +23,28 @@ HOOKS_FOR_CLAUDE = [
 ]
 
 
-def claude_settings(hook_command: str) -> dict:
+# StopFailure (tour terminé sur une erreur d'API) n'existe que dans les Claude Code récents :
+# on ne le déclare que si la version l'a (voir __main__.claude_argv), pour ne jamais gêner une
+# version plus ancienne. Il sert au décompte « raté » (outcomes.py).
+HOOK_STOP_FAILURE = "StopFailure"
+STOP_FAILURE_MIN_VERSION = (2, 1, 100)
+
+
+def claude_settings(hook_command: str, stop_failure: bool = False, statusline: str = "") -> dict:
     """Bloc `hooks` passé à `claude --settings` pour cette session uniquement."""
     def hooks(timeout, matcher=False):
         h = {"hooks": [{"type": "command", "command": hook_command, "timeout": timeout}]}
         return [dict(h, matcher="*") if matcher else h]
 
     out = {}
-    for name in HOOKS_FOR_CLAUDE:
+    for name in HOOKS_FOR_CLAUDE + ([HOOK_STOP_FAILURE] if stop_failure else []):
         if name == "PermissionRequest":
             out[name] = hooks(HOOK_WAIT_MAX_S + 10, matcher=True)  # peut attendre le bracelet
         else:
             out[name] = hooks(5, matcher="Tool" in name)
+    if statusline:
+        # Limit radar (usage.py): records rate_limits, then runs your own status line.
+        return {"hooks": out, "statusLine": {"type": "command", "command": statusline, "padding": 0}}
     return {"hooks": out}
 
 
@@ -69,6 +79,8 @@ def to_event(payload: dict) -> dict:
         event["claude_session_id"] = payload["session_id"]
     if payload.get("transcript_path"):
         event["transcript_path"] = payload["transcript_path"]
+    if name == "StopFailure":
+        event["error"] = str(payload.get("error") or "")[:40]  # rate_limit, server_error… (resume.py)
     if name == "PermissionRequest":
         event["summary"] = summarize_tool(payload.get("tool_name", "?"), payload.get("tool_input"))
         # For Autopilot (rules and the local log, never synced): the tool and its target.
@@ -135,7 +147,17 @@ def main(argv=None) -> int:
     if not session:
         return 0
     event = to_event(payload)
+    if plugin_mode and event["event"] == "Stop":
+        event["reply"] = True  # la file de tâches peut répondre par le prompt suivant (chain.py)
     reply = _send(session, event)
+    if event.get("reply") and not event.get("wait"):
+        try:
+            text = json.loads(reply or b"{}").get("continue_with")
+        except ValueError:
+            text = None
+        if text:
+            sys.stdout.write(json.dumps({"decision": "block", "reason": text}, ensure_ascii=False))
+        return 0
     if event.get("wait"):
         try:
             decision = json.loads(reply or b"{}").get("decision")

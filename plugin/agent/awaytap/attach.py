@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Dict, Optional
 
-from . import autopilot, away, plan, registry
+from . import autopilot, away, chain, night, plan, registry, resume
 from . import state as st
 
 AGENT_DIR = str(Path(__file__).resolve().parents[1])
@@ -171,6 +171,7 @@ def serve(session_id: str, claude_sid: str, watch_pid: int, cwd: str, tool: str 
         "claude_session_id": claude_sid,
         "transcript_path": None,
         "attached": True,            # suivie par le plugin : pas de pseudo-terminal
+        "queue": [],                 # file de tâches / boucles : envoyées par le hook Stop (chain.py)
     }
     registry.write(meta)
 
@@ -214,6 +215,10 @@ def serve(session_id: str, claude_sid: str, watch_pid: int, cwd: str, tool: str 
 
     def handle_action(req: dict) -> dict:
         action = str(req.get("action", ""))
+        if action == "stop" and (meta["queue"] or meta.get("night")):
+            meta["queue"] = []  # « stop » vide la file et arrête la boucle, même sans terminal
+            finish_night(stopped=True, reason="stopped by you")
+            registry.write(meta)
         err = st.check_action(action, meta["state"])
         if err:
             raise ValueError(err)
@@ -269,12 +274,46 @@ def serve(session_id: str, claude_sid: str, watch_pid: int, cwd: str, tool: str 
         if name == "PermissionRequest":
             meta["decision_via"] = "mac"
             registry.write(meta)
+        if name == "Stop":
+            if not meta["queue"]:
+                chain.start_due_night(meta, session_id)
+            text = chain.next_prompt(meta, notify=resume.notify)
+            if text is not None:
+                set_state(st.WORKING)  # le hook renvoie ce prompt à Claude Code : le tour continue
+                registry.write(meta)
+                return {"ok": True, "decision": None, "continue_with": text}
+            if meta.get("night"):
+                finish_night()
+        elif name == "StopFailure" and req.get("error") not in resume.OTHER_ERRORS:
+            limit = resume.read_limit(meta.get("transcript_path"))
+            if limit:
+                night.note(meta.get("night"), "limits")
+                resume.notify("Awaytap: usage limit", resume.limit_message(
+                    limit, project, None, plan.pro_active(), False))
         return {"ok": True, "decision": None}
+
+    def finish_night(stopped: bool = False, reason: str = "") -> None:
+        job_id = meta.pop("night", None)
+        meta.pop("night_sent", None)
+        if not job_id:
+            return
+        import threading
+
+        def report_it() -> None:
+            report = night.finish(job_id, stopped=stopped, reason=reason)
+            if report:
+                resume.notify("Awaytap: night shift", night.report_line(report))
+        threading.Thread(target=report_it, daemon=True).start()
 
     def handle_inject(req: dict) -> dict:
         raise ValueError(NOT_TYPED)
 
-    handlers = {"inject": handle_inject, "action": handle_action, "event": handle_event,
+    def handle_queue(req: dict) -> dict:
+        res = chain.handle_queue(meta, req)
+        registry.write(meta)
+        return {**res, "session": session_id}
+
+    handlers = {"inject": handle_inject, "queue": handle_queue, "action": handle_action, "event": handle_event,
                 "status": lambda req: {"ok": True, **meta}}
 
     def handle_request(conn: socket.socket, line: bytes) -> bool:

@@ -97,6 +97,17 @@
           }
         ]
       }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/awaytap\" hook --plugin",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

@@ -51,3 +51,8 @@ def action(name: str, session_id: Optional[str] = None) -> dict:
 
 def status(session_id: Optional[str] = None) -> dict:
     return request({"type": "status"}, session_id)
+
+
+def queue(op: str = "list", text: str = "", session_id: Optional[str] = None) -> dict:
+    """Task queue (Pro): add a task sent when the current one is done, list, or clear."""
+    return request({"type": "queue", "op": op, "text": text}, session_id)

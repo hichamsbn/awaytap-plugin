@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional
 
-from . import cloud, e2e, inject, messages, registry, remote
+from . import cloud, e2e, inject, loops, messages, plan, quiet, registry, remote, tokens
 from . import state as st
 
 TAKE_WAIT_S = 2
@@ -119,14 +119,18 @@ def watch_state() -> dict:
     """Ce que la Watch affiche, chiffré pour elle : même forme que `awaytap remote` /status,
     plus `since` (l'instant de la demande de permission, renvoyé avec approve / deny)."""
     meta = remote._target("approve")
+    extra = remote.wrist_extras()
     if meta is None:
-        return {"status": "no_session", "pending_prompt": "", "project": "", "since": 0}
+        return {"status": "no_session", "pending_prompt": "", "project": "", "since": 0, **extra}
     s = meta.get("state")
+    if quiet.held_back(meta):
+        s = st.WORKING  # ne pas déranger : la Watch ne vibre qu'après l'escalade (quiet.py)
     label = {st.PERMISSION: "waiting_approval", st.WORKING: "running", st.STARTING: "running"}.get(s, "idle")
     return {"status": label,
             "pending_prompt": (meta.get("pending") or "") if s == st.PERMISSION else "",
             "project": os.path.basename((meta.get("cwd") or "").rstrip("/")),
-            "since": meta.get("state_since", 0) if s == st.PERMISSION else 0}
+            "since": meta.get("state_since", 0) if s == st.PERMISSION else 0, **extra}
+
 
 
 # --- Boucle ---------------------------------------------------------------------------------
@@ -215,6 +219,9 @@ class Relay:
                 meta = remote._target(None)
                 if meta is None:
                     return False, "No session running. Start one on your Mac with awaytap claude."
+                looped = loops.dispatch(text, meta["id"])
+                if looped:
+                    return True, looped
                 inject.send(text, meta["id"])
                 return True, f"Sent to {_project(meta)}."
             if kind == "prompt":
@@ -225,6 +232,13 @@ class Relay:
                 meta = remote._target(None)
                 if meta is None:
                     return False, "no session running"
+                looped = loops.dispatch(text, meta["id"])  # « loop polish » dicté ou touché sur la Watch
+                if looped:
+                    return True, looped
+                if meta.get("state") in (st.WORKING, st.PERMISSION) and plan.pro_active():
+                    # File de tâches (Pro) : dicté pendant qu'il travaille = la tâche suivante.
+                    n = len(inject.queue("add", text, meta["id"]).get("queue") or [])
+                    return True, f"Queued for {_project(meta)} ({n} in line)"
                 inject.send(text, meta["id"])
                 return True, f"Sent to {_project(meta)}"
             if kind in ("approve", "deny", "stop"):
@@ -256,6 +270,10 @@ class Relay:
             self.hello()
         self.refresh_peers()
         self.publish()
+        try:
+            quiet.tick()  # escalade par iMessage des demandes qui attendent trop longtemps
+        except OSError:
+            pass
         cmds = self._call("relay_take", p_wait_s=TAKE_WAIT_S) or []
         for cmd in cmds:
             if cmd.get("from_id") not in self.trusted:

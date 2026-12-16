@@ -236,10 +236,25 @@ def _cache_path() -> Path:
 
 def load_sessions(root: Optional[Path] = None, use_cache: bool = True,
                   codex_root: Optional[Path] = None) -> List[dict]:
-    """Sessions Claude Code + Codex. Avec `root` seul (tests), Codex n'est lu que si `codex_root` est donné."""
-    if root is None:
-        codex_root = codex_root or codex_sessions_dir()
-    root = root or claude_projects_dir()
+    """Sessions Claude Code + Codex. Avec `root` seul (tests), Codex n'est lu que si `codex_root` est donné.
+    Sans argument : chaque compte connecté (accounts.py), chaque session porte `account`."""
+    # (dossier, lecteur, compte) : un compte = un dossier de config Claude Code ou Codex.
+    roots = []
+    if root is None and codex_root is None and not (
+            os.environ.get("AWAYTAP_CLAUDE_PROJECTS") or os.environ.get("AWAYTAP_CODEX_SESSIONS")):
+        from . import accounts
+        for a in accounts.connected():
+            folder = Path(a["path"])
+            if a["app"] == "claude":
+                roots.append((folder / "projects", _session_files, parse_session, accounts.label(a)))
+            else:
+                roots.append((folder / "sessions", _codex_files, parse_codex_session, accounts.label(a)))
+    else:
+        if root is None:
+            codex_root = codex_root or codex_sessions_dir()
+        roots.append((root or claude_projects_dir(), _session_files, parse_session, None))
+        if codex_root is not None:
+            roots.append((codex_root, _codex_files, parse_codex_session, None))
     cache: Dict[str, dict] = {}
     cp = _cache_path()
     if use_cache and cp.exists():
@@ -251,10 +266,8 @@ def load_sessions(root: Optional[Path] = None, use_cache: bool = True,
             cache = {}
 
     sessions, new_cache = [], {}
-    files = [(p, parse_session) for p in _session_files(root)]
-    if codex_root is not None:
-        files += [(p, parse_codex_session) for p in _codex_files(codex_root)]
-    for path, parser in files:
+    files = [(p, parser, account) for folder, lister, parser, account in roots for p in lister(folder)]
+    for path, parser, account in files:
         try:
             stat = path.stat()
         except OSError:
@@ -268,7 +281,7 @@ def load_sessions(root: Optional[Path] = None, use_cache: bool = True,
             summary = parser(path)
         new_cache[key] = {"sig": sig, "summary": summary}
         if summary:
-            sessions.append(summary)
+            sessions.append(dict(summary, account=account) if account else summary)
 
     if use_cache:
         cp.parent.mkdir(parents=True, exist_ok=True)

@@ -2,7 +2,9 @@
 
 N'envoie que des métadonnées :
 - sessions : projet, source, dates, durées, nombre de prompts, modèles, tokens ;
-- état en direct : projet, outil, état (« travaille », « attend ta permission »…).
+- état en direct : projet, outil, état (« travaille », « attend ta permission »…) ;
+- résultats par jour : nombre de tours finis, ratés, arrêtés, de réponses refusées ou approuvées
+  (outcomes.py) — que des nombres, ni projet ni texte.
 Jamais : prompts, réponses, code, chemins complets, ni la commande en attente
 (elle peut contenir des secrets). Les identifiants de session sont remplacés par
 une empreinte HMAC dont la clé reste sur le Mac.
@@ -27,7 +29,7 @@ import urllib.parse
 import urllib.request
 from typing import Callable, List, Optional
 
-from . import history, registry
+from . import accounts, history, outcomes, registry
 
 # Valeurs publiques (clé « publishable », faite pour être distribuée).
 DEFAULT_URL = "https://mprdmqdnrmbkzvhithuw.supabase.co"
@@ -190,6 +192,60 @@ def link(on_code: Callable[[str, float], None], poll_every: float = 2.0,
     raise CloudError("code expired: run `awaytap link` again")
 
 
+# --- Connect (consent page, several accounts) -------------------------------------------
+# `awaytap connect` (and /awaytap:connect in Claude Code) opens awaytap.com/connect?code=…, which
+# asks "Connect Claude Code to Awaytap?" with the Claude and Codex accounts found on this Mac.
+# The ticked ones are the only ones synced. Works on a Mac not linked yet (it links it) and on a
+# linked one (it changes which accounts are connected, the device stays the same).
+
+CLIENTS = ("claude_code", "codex", "cli")
+
+
+def connect_url(code: str) -> str:
+    return f"{site_url()}/connect.html?code={urllib.parse.quote(code)}"
+
+
+def connect(on_code: Callable[[str, float], None], client: str = "cli", poll_every: float = 2.0,
+            sleep: Callable[[float], None] = time.sleep) -> dict:
+    """Shows the consent page and waits for Yes. Returns {status, creds, accounts}: status is
+    "linked" (new link), "approved" (accounts changed on a linked Mac) or "legacy" (server
+    without connect_*: the old pairing ran, accounts unchanged)."""
+    client = client if client in CLIENTS else "cli"
+    found = accounts.discover()
+    creds = load_credentials()
+    name = (creds or {}).get("device_name") or device_name()
+    payload = {"p_device_name": name, "p_platform": "macos " + platform.mac_ver()[0], "p_client": client,
+               "p_accounts": [accounts.public(a) for a in found]}
+    if creds:
+        payload["p_token"] = creds["device_token"]
+    try:
+        row = rpc("connect_start", payload)[0]
+    except CloudError as e:
+        if e.code in ("PGRST202", "42883") and not creds:
+            return {"status": "legacy", "creds": link(on_code, poll_every, sleep), "accounts": None}
+        raise _revoked(e) from e
+    on_code(row["code"], 600)
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        sleep(poll_every)
+        res = rpc("connect_poll", {"p_poll_secret": row["poll_secret"]})[0]
+        status = res["status"]
+        if status in ("linked", "approved"):
+            keys = {a.get("key") for a in (res.get("accounts") or []) if isinstance(a, dict)}
+            chosen = [a for a in found if a["key"] in keys]
+            accounts.save_connected([a["key"] for a in chosen])
+            if status == "linked":
+                creds = {"device_token": res["device_token"], "device_name": name,
+                         "hmac_secret": id_secret(), "linked_at": time.time()}
+                _save_credentials(creds)
+            return {"status": status, "creds": creds, "accounts": chosen}
+        if status == "declined":
+            raise CloudError("connection declined on the website: nothing changed", "declined")
+        if status == "expired":
+            break
+    raise CloudError("code expired: run `awaytap connect` again")
+
+
 # --- Projets privés ---------------------------------------------------------------
 # ~/.awaytap/privacy.json : {"exclude": ["client-*", "perso"], "mask_names": false}
 # - exclude : motifs (comme dans un terminal : *, ?) comparés au nom du dossier, sans tenir
@@ -271,6 +327,9 @@ def session_payload(secret: str, s: dict, settings: Optional[dict] = None) -> di
         "models": {str(k)[:80]: int(v) for k, v in (s.get("models") or {}).items()},
         "tokens": {k: int(v) for k, v in (s.get("tokens") or {}).items()
                    if k in ("input", "output", "cache_read", "cache_creation")},
+        # The Claude or Codex account it ran under (its email, or its folder name): one Mac can
+        # connect several (accounts.py). A server without 0021 ignores the field.
+        **({"account": str(s["account"])[:254]} if s.get("account") else {}),
     }
 
 
@@ -284,8 +343,14 @@ def live_payload(creds: Optional[dict] = None, settings: Optional[dict] = None) 
         if is_excluded(project, settings):
             continue
         state = "outdated" if registry.is_outdated(m) else (m.get("state") or "starting")
-        out.append({"project": shown_name(project, secret, settings),
-                    "tool": str(m.get("tool") or "")[:20], "state": state[:20]})
+        item = {"project": shown_name(project, secret, settings),
+                "tool": str(m.get("tool") or "")[:20], "state": state[:20]}
+        if m.get("account"):
+            from . import usage
+            used = usage.short(str(m["account"]))  # radar de limite : {"5h": 72, "7d": 30}
+            if used:
+                item["usage"] = used
+        out.append(item)
     return out
 
 
@@ -355,6 +420,38 @@ def _save_sent(creds: dict, settings: dict, sent: dict, full_at: float) -> None:
         pass
 
 
+def _outcomes_path():
+    return registry.awaytap_home() / "outcomes-sent.json"
+
+
+def sync_outcomes(creds: dict, settings: Optional[dict] = None) -> int:
+    """Envoie les décomptes de résultats par jour (outcomes.py) s'ils ont changé depuis le dernier
+    envoi. Que des nombres. Un serveur sans cette fonction, ou un échec réseau, ne gêne jamais la
+    synchro des sessions : seul un appareil révoqué remonte. Renvoie le nombre de lignes envoyées."""
+    settings = settings if settings is not None else load_privacy()
+    rows = outcomes.daily_counts(excluded=lambda p: is_excluded(p, settings))
+    stamp = _digest([creds.get("device_token"), rows])
+    try:
+        if json.loads(_outcomes_path().read_text()).get("digest") == stamp:
+            return 0
+    except (OSError, ValueError):
+        pass
+    try:
+        for i in range(0, len(rows), 1000):
+            rpc("sync_outcomes", {"p_token": creds["device_token"], "p_rows": rows[i:i + 1000]})
+    except CloudError as e:
+        if e.code == "28000":
+            err = _revoked(e)
+            _record(last_error=str(err), last_error_at=time.time())
+            raise err from e
+        return 0  # PGRST202 : serveur pas encore à jour ; sinon réseau : on réessaie à la prochaine passe
+    try:
+        _outcomes_path().write_text(json.dumps({"digest": stamp}))
+    except OSError:
+        pass
+    return len(rows)
+
+
 def sync_once(creds: dict, include_history: bool = True, full: bool = False) -> int:
     """Envoie l'état en direct et, avec include_history, les sessions qui ont changé depuis le
     dernier envoi (empreinte locale par session). Tout est renvoyé une fois par jour, après un
@@ -410,6 +507,7 @@ def sync_once(creds: dict, include_history: bool = True, full: bool = False) -> 
             _record(last_error=str(err), last_error_at=time.time())
             raise err from e
     if include_history:
+        sync_outcomes(creds, settings)
         if everything:
             _save_sent(creds, settings, hashes, time.time())
         else:

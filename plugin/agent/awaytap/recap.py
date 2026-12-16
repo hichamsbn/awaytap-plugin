@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 from typing import List, Optional
 from xml.sax.saxutils import escape
 
-from . import autopilot
+from . import autopilot, tokens as tokens_mod, value
 
 MARK = ('<path d="M30 10H96V24H30Z M74 10H88V90H74Z M30 10H46L66 90H52L38 34L24 90H10Z"/>'
         '<path fill="none" stroke="#fff" stroke-width="12" d="M23 62L33 73L51 50"/>')
@@ -55,6 +55,8 @@ def build(sessions: List[dict], entries: Optional[List[dict]] = None, now: Optio
         "sessions": len(week),
         "prompts": sum(s.get("prompts") or 0 for s in week),
         "tokens": tokens,
+        "api_usd": value.summary(sessions, now)["week"],        # estimate, same count as `awaytap value`
+        "api_tokens": tokens_mod.summary(sessions, now)["week"]["total"],
         "streak": streak(sessions, _day(now)),
         "best_day": best[0].strftime("%A") if best else None,
         "days": [round(per_day.get(_day(since + 86400 * (i + 1)), 0) / 3600, 1) for i in range(7)],
@@ -72,6 +74,8 @@ def _hours(seconds: float) -> str:
 
 
 def _compact(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.1f}B"
     if n >= 1_000_000:
         return f"{n / 1_000_000:.1f}M"
     if n >= 1000:
@@ -109,7 +113,11 @@ def svg(r: dict) -> str:
     line = (f"Autopilot: {r['auto_approved']} requests, {_hours(r['saved_s'])} saved"
             if r["auto_approved"] else f"{r['interruptions']} requests answered")
     out.append(f'<text x="640" y="520" fill="#fff" font-size="26" font-weight="600">{escape(line)}</text>')
-    if r.get("best_day"):
+    if r.get("api_usd", 0) >= 1:
+        # What the week's tokens would cost on the pay-as-you-go API: the number people share.
+        out.append(f'<text x="640" y="560" fill="#cdd7fb" font-size="22">≈ {escape(value.money(r["api_usd"]))}'
+                   f' at API prices · {_compact(r["api_tokens"])} tokens</text>')
+    elif r.get("best_day"):
         out.append(f'<text x="640" y="560" fill="#cdd7fb" font-size="22">Busiest day: {escape(r["best_day"])}'
                    f' · {_compact(r["tokens"])} tokens</text>')
     out.append('<text x="1128" y="600" fill="#cdd7fb" font-size="20" text-anchor="end">awaytap.com</text>')

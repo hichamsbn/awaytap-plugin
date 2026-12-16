@@ -10,6 +10,7 @@ Tout reste sur le Mac, aucun serveur :
     @a stop                  interrompt l'agent
     @a status                état en une ligne
     @a help                  rappel des commandes
+    @a loop <nom>            lance une boucle de prompts (awaytap loop)
     @a <texte>               tapé dans la session, comme la dictée
 - les réponses partent par AppleScript (app Messages) dans la même conversation :
   une ligne d'état, jamais de code, de commande ni de contenu de fichier.
@@ -31,7 +32,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from . import inject, registry, remote
+from . import inject, loops, quiet, registry, remote
 from . import state as st
 
 DEFAULT_PREFIXES = ("@a", "away")
@@ -334,6 +335,9 @@ class Bridge:
                 meta = remote._target(None)
                 if meta is None:
                     return "No session running. Start one on the Mac with `awaytap claude`."
+                looped = loops.dispatch(arg, meta["id"])
+                if looped:
+                    return looped
                 inject.send(arg, meta["id"])
                 return f"Sent to {project(meta)}."
             meta = remote._target(cmd)
@@ -376,6 +380,9 @@ class Bridge:
             before = self.states.get(m["id"])
             self.states[m["id"]] = now
             if before == now or not self._notify_on():
+                continue
+            if now[0] == st.PERMISSION and quiet.held_back(m):
+                self.states[m["id"]] = before  # ne pas déranger : annoncée plus tard, par l'escalade
                 continue
             if now[0] == st.PERMISSION:
                 self.announced = (m["id"], now[1])
@@ -529,6 +536,10 @@ def cmd_run() -> int:
         while True:
             if not bridge.chat_ids:  # conversation créée après le lancement
                 bridge.chat_ids = self_chats(conn, cfg["handles"])
+            try:
+                quiet.tick()
+            except OSError:
+                pass
             try:
                 for line in bridge.poll_once():
                     print(f"  → {line}")

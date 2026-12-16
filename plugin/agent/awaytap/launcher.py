@@ -16,19 +16,24 @@ import signal
 import socket
 import sys
 import termios
+import threading
+import subprocess
 import time
 import tty
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import autopilot, away, onboarding, plan, registry
+from . import autopilot, away, loops, night, onboarding, outcomes, plan, quiet, registry, resume, value
 from . import state as st
 
 AGENT_DIR = str(Path(__file__).resolve().parents[1])
 
 SUBMIT_DELAY_S = 0.15   # pause entre le texte et la touche Entrée
 MAX_TEXT_LEN = 4000
+QUEUE_MAX = 40
+NIGHT_POLL_S = float(os.environ.get("AWAYTAP_NIGHT_POLL_S", "30"))   # relire les shifts planifiés
+QUEUE_DELAY_S = 1.5     # pause entre la fin d'un tour et la tâche suivante
 TOUCH_THROTTLE_S = 1.0
 
 
@@ -122,6 +127,12 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
         "claude_session_id": None,   # relie la session à son fichier ~/.claude/projects/…jsonl
         "transcript_path": None,
     }
+    if tool == "claude":
+        try:
+            from . import usage
+            meta["account"] = usage.account_key()  # radar de limite : le compte de cette session
+        except (OSError, ValueError):
+            pass
     registry.write(meta)
 
     clients: Dict[socket.socket, bytes] = {}
@@ -132,6 +143,141 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
     held: Optional[socket.socket] = None    # hook PermissionRequest en attente d'une décision
     project = os.path.basename(os.getcwd().rstrip("/"))
     open_request: Optional[dict] = None     # demande de permission en cours (journal Autopilot)
+    turn_open = False                       # un prompt est parti, le tour n'est pas fini (journal des résultats)
+    planner = resume.Planner()              # reprise après une limite d'usage (resume.py)
+    recheck: List[float] = []               # relire le transcript un peu après un StopFailure
+    queue_due: List[float] = []             # file de tâches : envoyer la suivante à cet instant (monotonic)
+    meta["queue"] = []                      # file de tâches (Pro) : envoyées une à une, à la fin de chaque tour
+
+    def send_next() -> None:
+        """File de tâches : tape la suivante si l'agent attend un prompt."""
+        if not meta["queue"] or meta["state"] != st.IDLE:
+            return
+        cap = value.over_budget()
+        if cap:  # budget du jour atteint : la file et la boucle s'arrêtent, sans toucher à ce que tu tapes
+            meta["queue"] = []
+            registry.write(meta)
+            reason = f"daily budget of {value.money(cap)} reached"
+            resume.notify("Awaytap: budget reached", f"{project}: {reason}. The queue and loops are paused.")
+            end_night(stopped=True, reason=reason)
+            return
+        text = meta["queue"].pop(0)
+        if meta.get("night"):
+            night.note(meta["night"], "sent")
+            meta["night_sent"] = meta.get("night_sent", 0) + 1
+        t0 = time.monotonic()
+        pending.append((t0, text.encode()))
+        pending.append((t0 + SUBMIT_DELAY_S, b"\r"))
+        count("sent")
+        set_state(st.WORKING)
+        registry.write(meta)
+
+    def handle_queue(req: dict) -> dict:
+        op = str(req.get("op") or "list")
+        if op == "clear":
+            meta["queue"] = []
+        elif op in ("add", "add_many"):
+            # add_many : une boucle de prompts (loops.py), une ligne par prompt.
+            raw = str(req.get("text", ""))
+            texts = [sanitize(t) for t in (raw.split("\n") if op == "add_many" else [raw])]
+            texts = [t for t in texts if t]
+            if not texts:
+                raise ValueError("empty text")
+            if not plan.pro_active():
+                raise ValueError("the task queue is part of Awaytap Pro (awaytap pro trial)")
+            if len(meta["queue"]) + len(texts) > QUEUE_MAX:
+                raise ValueError(f"the queue is full ({QUEUE_MAX} tasks)")
+            if meta["state"] in (st.ENDED,):
+                raise ValueError("the session has ended")
+            meta["queue"].extend(texts)
+            if meta["state"] == st.IDLE:
+                queue_due[:] = [time.monotonic() + 0.2]  # rien ne tourne : on l'envoie tout de suite
+        elif op != "list":
+            raise ValueError("unknown queue operation")
+        registry.write(meta)
+        return {"ok": True, "session": session_id, "queue": list(meta["queue"])}
+
+    def on_limit(limit: dict) -> None:
+        """Limite d'usage : la session attend sa réouverture, puis reprend seule (Pro, réglable)."""
+        pro, enabled = plan.pro_active(), resume.settings()["enabled"]
+        due = planner.on_limit(limit, allowed=pro and enabled and not practice)
+        meta["limit"] = {"kind": limit["kind"], "resets_at": limit["resets_at"], "resume_at": due}
+        set_state(st.LIMITED)
+        night.note(meta.get("night"), "limits")
+        resume.notify("Awaytap: usage limit", resume.limit_message(limit, project, due, pro, enabled))
+
+    def clear_limit() -> None:
+        planner.cancel()
+        if meta.pop("limit", None) is not None:
+            registry.write(meta)
+
+    def end_night(stopped: bool = False, reason: str = "", wait: bool = False) -> None:
+        """Night shift terminé : rapport par notification (et iMessage si activé).
+        Le rapport relit l'historique (quelques secondes) : dans un fil, sans bloquer la session."""
+        job_id = meta.pop("night", None)
+        meta.pop("night_sent", None)
+        if not job_id:
+            return
+
+        def report_it() -> None:
+            report = night.finish(job_id, stopped=stopped, reason=reason)
+            if report:
+                line = night.report_line(report)
+                resume.notify("Awaytap: night shift", line)
+                try:
+                    if quiet.settings()["imessage"] and (send := quiet.imessage_sender()):
+                        send(line)
+                except OSError:
+                    pass
+        worker = threading.Thread(target=report_it, daemon=not wait)
+        worker.start()
+        if wait:
+            worker.join(20)
+        registry.write(meta)
+
+    awake: List[subprocess.Popen] = []
+
+    def keep_awake() -> None:
+        """Mac réveillé tant qu'un night shift est prévu : caffeinate suit ce processus."""
+        if awake or os.environ.get("AWAYTAP_NO_NOTIFY") or sys.platform != "darwin":
+            return
+        try:
+            awake.append(subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        except OSError:
+            pass
+
+    def start_night() -> None:
+        """Heure d'un night shift arrivée : cette session prend la boucle, si elle le peut."""
+        if practice or meta["state"] == st.ENDED or meta.get("night"):
+            return
+        job = night.claim_due(session_id)
+        if job is None:
+            return
+        try:
+            if not plan.pro_active():
+                raise ValueError("Night shift is part of Awaytap Pro")
+            prompts = loops.plan(job["loop"])
+            if len(meta["queue"]) + len(prompts) > QUEUE_MAX:
+                raise ValueError("the queue is full")
+        except ValueError as e:
+            if "Pro" in str(e):
+                night.finish(job["id"], stopped=True, reason=str(e))
+                resume.notify("Awaytap: night shift", f"{project}: {e}. Try it free: awaytap pro trial")
+            else:
+                night.defer(job["id"], 900)  # file pleine ou boucle introuvable : on réessaie dans 15 min
+            return
+        meta["night"], meta["night_sent"] = job["id"], 0
+        meta["queue"].extend(sanitize(t) for t in prompts)
+        resume.notify("Awaytap: night shift", f"{project}: {job['loop']} is starting ({len(prompts)} prompts).")
+        if meta["state"] == st.IDLE:
+            queue_due[:] = [time.monotonic() + 0.2]
+        registry.write(meta)
+
+    def count(kind: str) -> None:
+        """Compte un résultat (done, failed, stopped, sent, refused) ; jamais pour `awaytap try`."""
+        if not practice:
+            outcomes.record(kind, project, tool_name)
 
     def log_request(outcome: str, via: str) -> None:
         """Note la demande en cours comme répondue (Autopilot : interruptions et temps d'attente)."""
@@ -178,7 +324,9 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
             raise ValueError("empty text")
         err = st.check_inject(meta["state"])
         if err:
+            count("refused")
             raise ValueError(err)
+        count("sent")
         now = time.monotonic()
         pending.append((now, text.encode()))
         if req.get("submit", True):
@@ -187,10 +335,20 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
         return {"ok": True, "session": session_id, "text": text}
 
     def handle_action(req: dict) -> dict:
+        nonlocal turn_open
         action = str(req.get("action", ""))
         err = st.check_action(action, meta["state"])
         if err:
+            if action in st.ACTIONS:  # une action inconnue n'est pas un résultat
+                count("refused")
             raise ValueError(err)
+        if action == "stop":
+            turn_open = False
+            count("stopped")
+            if meta["queue"] or meta.get("night"):
+                meta["queue"] = []  # « stop » arrête aussi la file et la boucle en cours
+                queue_due.clear()
+                end_night(stopped=True, reason="stopped by you")
         acted_on = meta["pending"]
         if meta["state"] == st.PERMISSION:
             log_request(action, str(req.get("via") or "awaytap"))
@@ -207,13 +365,18 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
         return {"ok": True, "session": session_id, "action": action, "target": acted_on, "via": via}
 
     def handle_event(req: dict) -> Optional[dict]:
-        nonlocal open_request
+        nonlocal open_request, turn_open
         for key in ("claude_session_id", "transcript_path"):
             if req.get(key) and meta.get(key) != req[key]:
                 meta[key] = req[key]
                 registry.write(meta)
         release_held(None)  # un nouvel événement rend caduque une attente précédente
         name = req.get("event")
+        if name == "UserPromptSubmit":
+            turn_open = True
+        elif name in ("Stop", "StopFailure", "Interrupt") and turn_open:
+            turn_open = False
+            count({"Stop": "done", "StopFailure": "failed", "Interrupt": "stopped"}[name])
         if open_request is not None and name != "PermissionRequest":
             # Répondue dans le terminal : l'outil a tourné (oui) ou le tour s'est arrêté (non).
             log_request("approve" if name in ("PreToolUse", "PostToolUse") else "deny", "terminal")
@@ -239,6 +402,19 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
                             "detail": autopilot.normalize(detail or req.get("summary") or ""), "agent": tool_name}
         new_state, pending_action = st.apply_event(meta["state"], req)
         set_state(new_state, pending_action)
+        if name == "StopFailure" and tool_name == "claude" and req.get("error") not in resume.OTHER_ERRORS:
+            limit = resume.read_limit(meta.get("transcript_path"))
+            if limit:
+                on_limit(limit)
+                return {"ok": True, "decision": None}
+            recheck.append(time.monotonic() + 3.0)  # la ligne n'est peut-être pas encore écrite
+        elif name in ("UserPromptSubmit", "SessionStart", "SessionEnd"):
+            clear_limit()
+            recheck.clear()
+        if name == "Stop" and meta["queue"] and meta["state"] == st.IDLE:
+            queue_due[:] = [time.monotonic() + QUEUE_DELAY_S]
+        elif name == "Stop" and meta.get("night") and not meta["queue"] and meta["state"] == st.IDLE:
+            end_night()  # le dernier prompt de la boucle est terminé
         if (req.get("event") == "PermissionRequest" and req.get("wait")
                 and st.hook_decisions_enabled()
                 and (away.active() or time.time() - last_keyboard > st.keyboard_idle_s())):
@@ -248,7 +424,7 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
             return None
         return {"ok": True, "decision": None}
 
-    handlers = {"inject": handle_inject, "action": handle_action, "event": handle_event,
+    handlers = {"inject": handle_inject, "action": handle_action, "event": handle_event, "queue": handle_queue,
                 "status": lambda req: {"ok": True, **meta}}
 
     def handle_request(conn: socket.socket, line: bytes) -> bool:
@@ -276,6 +452,24 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
             timeout = None
             if pending:
                 timeout = max(0.0, min(t for t, _ in pending) - time.monotonic())
+            if queue_due:
+                wait = max(0.0, queue_due[0] - time.monotonic())
+                timeout = wait if timeout is None else min(timeout, wait)
+            if recheck:
+                wait = max(0.0, recheck[0] - time.monotonic())
+                timeout = wait if timeout is None else min(timeout, wait)
+            # Night shift : un shift peut être planifié à tout moment depuis un autre terminal, on relit
+            # le fichier au plus toutes les NIGHT_POLL_S secondes (un petit fichier JSON).
+            due_at = night.next_due()
+            wait = NIGHT_POLL_S
+            if due_at is not None:
+                if night.planned_soon():
+                    keep_awake()
+                wait = min(wait, max(0.5, due_at - time.time()))
+            timeout = wait if timeout is None else min(timeout, wait)
+            left = planner.seconds_left()
+            if left is not None:
+                timeout = left if timeout is None else min(timeout, left)
             watched = [master, server, *clients]
             if stdin_open:
                 watched.append(stdin_fd)
@@ -295,6 +489,9 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
                 if data:
                     last_keyboard = time.time()
                     mark_active()
+                    if meta["state"] == st.LIMITED:
+                        clear_limit()  # tu es revenu : la session est à toi, pas de reprise auto
+                        set_state(st.IDLE)
                     if held is not None:
                         # Tu reviens au clavier pendant que le hook attend : on lui
                         # rend la main pour que la boîte s'affiche. Cette frappe est
@@ -329,12 +526,36 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
                 else:
                     clients[conn] = buf
 
+            if queue_due and time.monotonic() >= queue_due[0]:
+                queue_due.clear()
+                send_next()
+            if (nd := night.next_due()) is not None and nd <= time.time():
+                start_night()
+            if recheck and time.monotonic() >= recheck[0]:
+                recheck.clear()
+                if meta["state"] == st.IDLE:
+                    limit = resume.read_limit(meta.get("transcript_path"))
+                    if limit:
+                        on_limit(limit)
+            if planner.take():
+                if meta["state"] == st.LIMITED:
+                    text = sanitize(resume.settings()["text"])
+                    t0 = time.monotonic()
+                    pending.append((t0, text.encode()))
+                    pending.append((t0 + SUBMIT_DELAY_S, b"\r"))
+                    meta.pop("limit", None)
+                    set_state(st.WORKING)
+                    night.note(meta.get("night"), "resumed")
+                    resume.notify("Awaytap: resumed", f"{project}: the limit has reset, your agent is working again.")
             now = time.monotonic()
             due = [p for p in pending if p[0] <= now]
             for item in due:
                 pending.remove(item)
                 _write_all(master, item[1])
     finally:
+        end_night(stopped=True, reason="the session ended", wait=True)
+        for p in awake:
+            p.terminate()
         if old_attrs is not None:
             termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_attrs)
         release_held(None)

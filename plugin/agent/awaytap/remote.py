@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-from . import inject, registry
+from . import inject, loops, quiet, registry
 from . import state as st
 
 DEFAULT_PORT = 7779
@@ -144,15 +144,43 @@ def _target(action: Optional[str]) -> Optional[dict]:
     return live[0]
 
 
+def wrist_extras() -> dict:
+    """Tokens spent today (every session, every account) and your loop names, for the Watch."""
+    from . import plan, tokens
+    out = {"loops": loops.names() if plan.pro_active() else []}
+    try:
+        out["tokens_today"] = tokens.today_total()
+        out["night"] = _night_line()
+    except OSError:
+        pass
+    return out
+
+
+def _night_line() -> str:
+    """A short line for the Watch: the running shift, or the last report in the morning."""
+    from . import night, plan
+    if not plan.pro_active():
+        return ""
+    for j in night.jobs():
+        if j["status"] == "running":
+            return f"Night shift {j['loop']}: {j.get('sent', 0)} of {j['total']}"
+    r = night.last_report()
+    if r and time.time() - float(r.get("finished_at") or 0) < 12 * 3600:
+        return f"Night shift {r['loop']}: {r.get('sent', 0)} of {r['total']} done"
+    return ""
+
+
 def status_payload() -> dict:
     meta = _target("approve")
     if meta is None:
-        return {"status": "no_session", "pending_prompt": "", "project": ""}
+        return {"status": "no_session", "pending_prompt": "", "project": "", **wrist_extras()}
     s = meta.get("state")
+    if quiet.held_back(meta):
+        s = st.WORKING  # ne pas déranger : la demande ne fait pas vibrer avant l'escalade (quiet.py)
     label = {st.PERMISSION: "waiting_approval", st.WORKING: "running", st.STARTING: "running"}.get(s, "idle")
     # Le nom de l'outil seulement : la commande peut contenir un secret et ce canal est en clair.
     tool = (meta.get("pending") or "").split(" · ", 1)[0].strip()[:40] if s == st.PERMISSION else ""
-    return {"status": label, "pending_prompt": tool,
+    return {**wrist_extras(), "status": label, "pending_prompt": tool,
             "project": os.path.basename(meta.get("cwd") or "")}
 
 
@@ -232,6 +260,9 @@ def make_handler(key: str, guard: Guard, allow_prompt: bool = False):
                     meta = _target(None)
                     if meta is None:
                         return self._send(HTTPStatus.CONFLICT, {"ok": False, "error": "no Awaytap session running"})
+                    looped = loops.dispatch(text, meta["id"])
+                    if looped:
+                        return self._send(HTTPStatus.OK, {"ok": True, "message": looped})
                     inject.send(text, meta["id"])
                     return self._send(HTTPStatus.OK, {"ok": True})
             except inject.InjectError as e:

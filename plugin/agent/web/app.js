@@ -3,6 +3,7 @@ const view = document.getElementById("view");
 const STATE = {
   starting: "starting", idle: "waiting for your prompt", working: "working",
   permission: "waiting for your approval", ended: "ended", outdated: "old version: restart it",
+  limited: "at its usage limit",
 };
 let live = [];
 let overviewCache = null;

@@ -29,6 +29,11 @@ PRO_FEATURES = [
     "Interruption insights: how often and how long your agent waits, per project and per hour",
     "Time saved, measured every week",
     "Full history of answered requests",
+    "Auto-resume: when Claude Code hits its usage limit, the session picks up again on its own once the limit resets",
+    "Task queue: line up tasks, from the terminal or dictated on the Watch; each starts when the previous one is done",
+    "Prompt loops: the prompts you repeat, saved once and run with one word, from the Mac or your wrist",
+    "Night shift: plan a loop for tonight; it chains across usage limits and you wake up to the report",
+    "Value and budget: your tokens at API prices, and a daily budget that pauses loops",
 ]
 
 
