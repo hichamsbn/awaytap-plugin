@@ -275,6 +275,21 @@ def cmd_budget(value_arg: str) -> int:
     return 0
 
 
+FOCUS_GUIDE = """Make an "Awaytap" Focus on your iPhone (30 seconds). Apple only lets you create it yourself.
+
+  1. iPhone: Settings › Focus › the + button › Custom.
+  2. Name it Awaytap, pick an icon and a colour. Next.
+  3. People: leave everyone silenced. Apps: add the Awaytap Watch app, so a request that waited too long
+     can still buzz you. Next, then Done.
+  4. Settings › Focus › turn on "Share Across Devices": your Mac and Apple Watch follow the same Focus.
+  5. On the Mac: awaytap quiet health on, then awaytap quiet modes add awaytap
+  6. Optional, in the Focus's settings: Set a Schedule, for example when you open your code editor or at a time.
+     Awaytap stays quiet whenever this Focus is on.
+
+Reading which Focus is on needs Full Disk Access for your terminal (System Settings › Privacy & Security).
+Only the name of the Focus is read, never your notifications."""
+
+
 def cmd_quiet(args) -> int:
     """Ne pas déranger : heures calmes, pause manuelle, escalade."""
     from . import quiet
@@ -311,6 +326,35 @@ def cmd_quiet(args) -> int:
             else:
                 print("Health: the wrist stays quiet during a Sleep or Workout Focus (your iPhone and Watch share them with the Mac).")
                 print("  No Health data is read, only which Focus is on. It needs Full Disk Access for your terminal.")
+                print("  Want your own \"Awaytap\" Focus? awaytap quiet guide  (then: awaytap quiet modes add awaytap)")
+    elif a == "guide":
+        print(FOCUS_GUIDE)
+        return 0
+    elif a == "modes":
+        from . import context
+        words = [w.strip() for w in v.replace(",", " ").split() if w.strip()]
+        cur = quiet.settings()["modes"]
+        have = list(context.DEFAULT_MODES) if cur == "all" else list(cur)
+        if words[:1] == ["all"]:
+            quiet.save(modes="all")
+        elif words[:1] in (["default"], ["reset"]):
+            quiet.save(modes=list(context.DEFAULT_MODES))
+        elif words[:1] == ["add"] and len(words) > 1:
+            quiet.save(modes=have + [w for w in words[1:] if w.lower() not in [h.lower() for h in have]])
+        elif words[:1] in (["remove"], ["rm"]) and len(words) > 1:
+            left = [h for h in have if h.lower() not in [w.lower() for w in words[1:]]]
+            if not left:
+                print("At least one mode has to stay (or use `awaytap quiet health off`)."); return 1
+            quiet.save(modes=left)
+        elif words:
+            quiet.save(modes=words)
+        modes = quiet.settings()["modes"]
+        print("Quiet during: " + ("every Focus mode" if modes == "all" else ", ".join(modes)))
+        defined = context.known_modes()
+        print("  Focus modes on this Mac: " + (", ".join(defined) if defined else "not readable (needs Full Disk Access for your terminal)"))
+        print("  Change it: awaytap quiet modes add awaytap   |   remove sleep   |   all   |   default")
+        print("  No Awaytap mode yet? awaytap quiet guide")
+        return 0
     elif a == "imessage":
         if v not in ("on", "off"):
             print("awaytap quiet imessage on|off"); return 1
@@ -326,7 +370,8 @@ def cmd_quiet(args) -> int:
     from . import context
     print("  Calendar: " + ("on" if cfg["calendar"] else "off (awaytap quiet calendar on)")
           + (f", not readable: {context.last_error['calendar']}" if cfg["calendar"] and "calendar" in context.last_error else ""))
-    print("  Health (Sleep and Workout Focus): " + ("on" if cfg["health"] else "off (awaytap quiet health on)")
+    followed = "every Focus mode" if cfg["modes"] == "all" else ", ".join(cfg["modes"])
+    print(f"  Focus modes ({followed}): " + ("on" if cfg["health"] else "off (awaytap quiet health on)")
           + (f", not readable: {context.last_error['focus']}" if cfg["health"] and "focus" in context.last_error else ""))
     print(f"  Quiet hours: {cfg['from']}-{cfg['to']}" if cfg["from"] else "  Quiet hours: none (awaytap quiet hours 22:00-08:00)")
     print(f"  A request still waiting after {cfg['escalate_min']} min buzzes anyway"
@@ -1125,7 +1170,7 @@ def main(argv=None) -> int:
     qu.add_argument("text", nargs="?", default="")
     qu.add_argument("-s", "--session", default=None)
     qt = sub.add_parser("quiet", help="do not disturb: quiet hours, a pause, escalation after N minutes")
-    qt.add_argument("action", nargs="?", choices=("show", "on", "off", "hours", "escalate", "imessage", "calendar", "health"), default="show")
+    qt.add_argument("action", nargs="?", choices=("show", "on", "off", "hours", "escalate", "imessage", "calendar", "health", "modes", "guide"), default="show")
     qt.add_argument("value", nargs="?", default="")
     qt.add_argument("--for", dest="for_", default="", help="with `on`: how long, e.g. 90m or 2h (default 1h)")
     fc = sub.add_parser("focus", help="focus session: quiet for N minutes, then a short summary")

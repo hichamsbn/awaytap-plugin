@@ -14,7 +14,8 @@ The dashboard always shows the real state: only what buzzes changes.
   focus session you start (`awaytap focus 50m`, which gives you a short summary when it ends).
 Settings: ~/.awaytap/quiet.json  {"from": "22:00", "to": "08:00", "until": null,
                                   "escalate_min": 10, "imessage": false,
-                                  "calendar": false, "health": false, "focus_until": null}
+                                  "calendar": false, "health": false, "modes": ["sleep", "workout"],
+                                  "focus_until": null}
 """
 from __future__ import annotations
 
@@ -56,6 +57,9 @@ def settings() -> dict:
             "until": float(until) if isinstance(until, (int, float)) else None,
             "escalate_min": max(1, min(esc, 240)), "imessage": bool(data.get("imessage")),
             "calendar": bool(data.get("calendar")), "health": bool(data.get("health")),
+            "modes": "all" if data.get("modes") == "all" else
+            [str(x) for x in data["modes"] if str(x).strip()][:20] if isinstance(data.get("modes"), list) and data["modes"]
+            else list(context.DEFAULT_MODES),
             "focus_until": float(data["focus_until"]) if isinstance(data.get("focus_until"), (int, float)) else None,
             "focus_since": float(data["focus_since"]) if isinstance(data.get("focus_since"), (int, float)) else None,
             "focus_tokens": int(data["focus_tokens"]) if isinstance(data.get("focus_tokens"), (int, float)) else 0}
@@ -117,7 +121,7 @@ def reason(now: Optional[float] = None, cfg: Optional[dict] = None) -> Optional[
         if event:
             return {"kind": "meeting", "text": "In a meeting", "end": event["end"]}
     if cfg["health"]:
-        mode = context.focus_mode(now)
+        mode = context.focus_mode(now, cfg["modes"])
         if mode:
             return {"kind": "health", "text": f"{mode} Focus", "end": None}
     return None
