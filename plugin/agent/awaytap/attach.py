@@ -147,8 +147,7 @@ def serve(session_id: str, claude_sid: str, watch_pid: int, cwd: str, tool: str 
     except FileNotFoundError:
         pass
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(sock_path))
-    os.chmod(sock_path, 0o600)
+    registry.bind_private(server, str(sock_path))
     server.listen(8)
     server.setblocking(False)
 

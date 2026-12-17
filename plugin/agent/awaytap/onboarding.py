@@ -75,7 +75,7 @@ def checklist() -> List[dict]:
     """Les étapes, dans l'ordre conseillé. `optional` : utile, mais Awaytap marche sans."""
     done = marks()
     live = registry.list_live()
-    agent_running = any(m.get("tool") in ("claude", "codex") for m in live)
+    agent_running = any(m.get("tool") in ("claude", "codex", "gemini", "aider") for m in live)
     return [
         {"id": "practice", "title": "Practice once, without an agent",
          "detail": "One minute with a fake agent: give it a task, approve one request, deny another. "

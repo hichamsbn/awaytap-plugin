@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-from . import inject, loops, quiet, registry
+from . import explain, inject, loops, quiet, registry
 from . import state as st
 
 DEFAULT_PORT = 7779
@@ -187,7 +187,11 @@ def status_payload() -> dict:
     label = {st.PERMISSION: "waiting_approval", st.WORKING: "running", st.STARTING: "running"}.get(s, "idle")
     # Le nom de l'outil seulement : la commande peut contenir un secret et ce canal est en clair.
     tool = (meta.get("pending") or "").split(" · ", 1)[0].strip()[:40] if s == st.PERMISSION else ""
-    return {**wrist_extras(), "status": label, "pending_prompt": tool,
+    info = (meta.get("explain") or {}) if s == st.PERMISSION else {}
+    # « Explique avant d'approuver » : une catégorie et un risque, jamais la commande (explain.py).
+    line = explain.wrist_line(info)
+    return {**wrist_extras(), "status": label, "pending_prompt": f"{tool}: {line}" if tool and line else tool,
+            "explain": info.get("text", ""), "risk": info.get("risk", ""),
             "project": os.path.basename(meta.get("cwd") or "")}
 
 
@@ -253,7 +257,7 @@ def make_handler(key: str, guard: Guard, allow_prompt: bool = False):
                     meta = _target(path)
                     if meta is None:
                         return self._send(HTTPStatus.CONFLICT, {"ok": False, "error": "no Awaytap session running"})
-                    inject.action(path, meta["id"])
+                    inject.action(path, meta["id"], via="watch")
                     return self._send(HTTPStatus.OK, {"ok": True, **status_payload()})
                 if path == "prompt":
                     if not allow_prompt:

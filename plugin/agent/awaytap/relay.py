@@ -126,8 +126,10 @@ def watch_state() -> dict:
     if quiet.held_back(meta):
         s = st.WORKING  # ne pas déranger : la Watch ne vibre qu'après l'escalade (quiet.py)
     label = {st.PERMISSION: "waiting_approval", st.WORKING: "running", st.STARTING: "running"}.get(s, "idle")
+    info = (meta.get("explain") or {}) if s == st.PERMISSION else {}
     return {"status": label,
             "pending_prompt": (meta.get("pending") or "") if s == st.PERMISSION else "",
+            "explain": info.get("text", ""), "risk": info.get("risk", ""),
             "project": os.path.basename((meta.get("cwd") or "").rstrip("/")),
             "since": meta.get("state_since", 0) if s == st.PERMISSION else 0, **extra}
 
@@ -201,7 +203,7 @@ class Relay:
         """Une ligne pour le SMS : projet, état, outil. Jamais la commande ni un chemin (le SMS passe en clair)."""
         meta = remote._target("approve")
         if meta is not None and meta.get("state") == st.PERMISSION:
-            return (f"{_project(meta)} needs approval for {messages.tool_only(meta.get('pending'))}. "
+            return (f"{_project(meta)} needs approval for {messages.asks_for(meta)}. "
                     f"Reply \"approve {self.approval_code(meta)}\" or \"deny\".")
         return messages.status_line()
 
@@ -255,7 +257,7 @@ class Relay:
                 if kind in ("approve", "deny") and seen and not sms:
                     if meta.get("state") != st.PERMISSION or f"{meta.get('state_since', 0):.3f}" != f"{float(seen):.3f}":
                         return False, "that request changed: look at the Watch again"
-                inject.action(kind, meta["id"])
+                inject.action(kind, meta["id"], via="relay")
                 done = {"approve": "Approved", "deny": "Denied", "stop": "Stopped"}[kind]
                 return True, f"{done} ({_project(meta)})"
             return False, "unknown command"

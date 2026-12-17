@@ -254,6 +254,13 @@ def project(meta: dict) -> str:
     return os.path.basename((meta.get("cwd") or "").rstrip("/")) or "session"
 
 
+def asks_for(m: dict) -> str:
+    """« Bash (Runs the tests (npm) · low risk) » : l'outil, et ce que fait la demande, jamais la commande."""
+    from .explain import wrist_line
+    why = wrist_line(m.get("explain") or {})
+    return f"{tool_only(m.get('pending'))} ({why})" if why else tool_only(m.get("pending"))
+
+
 def status_line() -> str:
     live = [m for m in registry.list_live() if not registry.is_outdated(m)]
     if not live:
@@ -262,7 +269,7 @@ def status_line() -> str:
     for m in live[:3]:
         s = m.get("state")
         if s == st.PERMISSION:
-            parts.append(f"{project(m)}: needs approval for {tool_only(m.get('pending'))}")
+            parts.append(f"{project(m)}: needs approval for {asks_for(m)}")
         else:
             parts.append(f"{project(m)}: {st_label(s)}")
     return " · ".join(parts)
@@ -352,7 +359,7 @@ class Bridge:
                     self.announced = key
                     return (f"{project(meta)} is asking for {tool_only(meta.get('pending'))}. "
                             f"Send '@a {cmd}' again to confirm.")
-            inject.action(cmd, meta["id"])
+            inject.action(cmd, meta["id"], via="imessage")
             self.announced = None
             done = {"approve": "Approved", "deny": "Denied", "stop": "Stopped"}[cmd]
             return f"{done} ({project(meta)})."
@@ -386,7 +393,7 @@ class Bridge:
                 continue
             if now[0] == st.PERMISSION:
                 self.announced = (m["id"], now[1])
-                sent.append(self.reply(f"{project(m)} needs approval for {tool_only(m.get('pending'))}. "
+                sent.append(self.reply(f"{project(m)} needs approval for {asks_for(m)}. "
                                        "Reply '@a approve' or '@a deny'."))
             elif now[0] == st.IDLE and before and before[0] in (st.WORKING, st.PERMISSION):
                 sent.append(self.reply(f"{project(m)} finished, waiting for your prompt."))

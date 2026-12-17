@@ -41,6 +41,20 @@ def socket_path(session_id: str) -> Path:
     return run_dir() / f"{session_id}.sock"
 
 
+def bind_private(server, path: str) -> None:
+    """Crée la socket Unix déjà réservée au propriétaire (0600) : pas un instant ouverte aux autres.
+
+    Le masque est posé avant bind() (qui crée le fichier), puis remis tel quel. Le chmod qui suit
+    ne sert que de filet si un système ignorait le masque pour les sockets.
+    """
+    old = os.umask(0o177)
+    try:
+        server.bind(path)
+    finally:
+        os.umask(old)
+    os.chmod(path, 0o600)
+
+
 def _meta_path(session_id: str) -> Path:
     return run_dir() / f"{session_id}.json"
 

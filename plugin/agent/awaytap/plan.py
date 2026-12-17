@@ -21,7 +21,7 @@ TRIAL_DAYS = 14
 PRICE_MONTHLY = "€24.99"
 PRICE_YEARLY_MONTHLY = "€19.99"
 PRICE_YEARLY = "€239.88"
-UPGRADE_URL = "https://awaytap.com/pricing.html#pro"
+UPGRADE_URL = "https://awaytap.com/dashboard#/invite"  # invite a developer: a month of Pro each
 
 PRO_FEATURES = [
     "Autopilot: rules approve the requests you always approve, the agent never stops for them",
@@ -58,11 +58,52 @@ def _save(data: dict) -> None:
     os.replace(tmp, path)
 
 
+def _server_path() -> Path:
+    return awaytap_home() / "account_plan.json"
+
+
+def server_cache() -> dict:
+    """Ce que le compte a dit la dernière fois (cloud.refresh_plan) : {device, checked_at, pro_until}."""
+    try:
+        data = json.loads(_server_path().read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_server_cache(data: dict) -> None:
+    path = _server_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _account_pro_until() -> float:
+    """Fin du Pro donné par le compte, si ce Mac y est connecté. 0 sinon."""
+    cached = server_cache()
+    try:
+        from . import cloud
+        creds = cloud.load_credentials()
+    except (ImportError, OSError, ValueError):
+        creds = None
+    if not creds or not cached.get("device") or cached.get("device") != cloud.device_key(creds):
+        return 0.0  # pas connecté, ou lu pour un autre appareil : ça ne compte pas
+    try:
+        return float(cached.get("pro_until") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def status(now: float = 0.0) -> dict:
     now = now or time.time()
     data = _load()
-    if data.get("plan") == "pro" and (not data.get("pro_until") or data["pro_until"] > now):
-        return {"plan": "pro", "active": True, "days_left": None, "trial_used": True}
+    # Le Pro vient du compte (serveur), jamais d'une ligne écrite dans plan.json.
+    until = _account_pro_until()
+    if until > now:
+        return {"plan": "pro", "active": True, "days_left": max(1, round((until - now) / 86400)),
+                "trial_used": bool(data.get("trial_started")), "source": "account"}
     started = data.get("trial_started")
     if started:
         left = TRIAL_DAYS - (now - started) / 86400

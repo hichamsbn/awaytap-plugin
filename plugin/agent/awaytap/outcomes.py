@@ -34,8 +34,19 @@ def _log_path() -> Path:
     return awaytap_home() / "outcomes.jsonl"
 
 
+SOURCES = ("claude_code", "codex", "gemini", "aider")
+# Synced as totals too (migration 0022): seconds the agent waited for an answer, and answers given
+# away from the keyboard (wrist, phone, Shortcuts). Numbers only, like the rest.
+SYNC_ONLY_KINDS = ("waited_s", "away")
+AWAY_VIA = ("watch", "relay", "imessage", "sms", "band")  # pas « terminal », « cli » ni « autopilot »
+
+
 def source_of(tool: Optional[str]) -> str:
-    return "codex" if str(tool or "").startswith("codex") else "claude_code"
+    t = str(tool or "")
+    for name in ("codex", "gemini", "aider"):
+        if t.startswith(name):
+            return name
+    return "claude_code"
 
 
 def record(kind: str, project: str, tool: Optional[str], ts: Optional[float] = None) -> None:
@@ -94,7 +105,13 @@ def daily_counts(days: int = KEEP_DAYS, now: Optional[float] = None,
         kind = PERMISSION_KINDS.get(str(e.get("outcome")))
         if kind is None or (excluded and excluded(e.get("project") or "")):
             continue
-        counts[(_day(e.get("ts") or 0), source_of(e.get("agent")), kind)] += 1
+        key = (_day(e.get("ts") or 0), source_of(e.get("agent")))
+        counts[(*key, kind)] += 1
+        if kind in ("approved", "denied"):
+            # Answered by you: how long the agent waited, and whether you were away from the keyboard.
+            counts[(*key, "waited_s")] += int(max(0.0, min(float(e.get("wait_s") or 0), 86400.0)))
+            if str(e.get("via") or "") in AWAY_VIA:
+                counts[(*key, "away")] += 1
     return [{"day": d, "source": s, "kind": k, "n": n} for (d, s, k), n in sorted(counts.items())]
 
 

@@ -420,6 +420,37 @@ def _save_sent(creds: dict, settings: dict, sent: dict, full_at: float) -> None:
         pass
 
 
+PLAN_EVERY_S = 6 * 3600
+
+
+def device_key(creds: Optional[dict]) -> str:
+    """Identifie l'appareil connecté sans garder sa clé en double : l'empreinte de la clé."""
+    token = (creds or {}).get("device_token") or ""
+    return hashlib.sha256(token.encode()).hexdigest()[:16] if token else ""
+
+
+def refresh_plan(creds: dict, force: bool = False) -> Optional[float]:
+    """Pro accordé par le compte (parrainage, cadeau : migration 0022), lu au plus toutes les 6 h.
+    Le serveur décide : le Mac ne garde que la date de fin, avec l'appareil qui l'a lue."""
+    from . import plan
+    cached = plan.server_cache()
+    if not force and cached.get("device") == device_key(creds) and time.time() - float(cached.get("checked_at") or 0) < PLAN_EVERY_S:
+        return cached.get("pro_until")
+    try:
+        rows = rpc("device_plan", {"p_token": creds["device_token"]})
+    except CloudError:
+        return cached.get("pro_until")  # serveur pas encore à jour ou réseau : on garde ce qu'on sait
+    until = None
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict) and rows[0].get("pro_until"):
+        try:
+            from datetime import datetime
+            until = datetime.fromisoformat(str(rows[0]["pro_until"]).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            until = None
+    plan.save_server_cache({"device": device_key(creds), "checked_at": time.time(), "pro_until": until})
+    return until
+
+
 def _outcomes_path():
     return registry.awaytap_home() / "outcomes-sent.json"
 
@@ -436,9 +467,18 @@ def sync_outcomes(creds: dict, settings: Optional[dict] = None) -> int:
             return 0
     except (OSError, ValueError):
         pass
+    def send(batch: list) -> None:
+        for i in range(0, len(batch), 1000):
+            rpc("sync_outcomes", {"p_token": creds["device_token"], "p_rows": batch[i:i + 1000]})
+
     try:
-        for i in range(0, len(rows), 1000):
-            rpc("sync_outcomes", {"p_token": creds["device_token"], "p_rows": rows[i:i + 1000]})
+        try:
+            send(rows)
+        except CloudError as e:
+            if e.code != "23514":
+                raise
+            # Serveur d'avant la migration 0022 : ni Gemini / Aider, ni temps d'attente. On envoie le reste.
+            send([r for r in rows if r["source"] in ("claude_code", "codex") and r["kind"] in outcomes.KINDS])
     except CloudError as e:
         if e.code == "28000":
             err = _revoked(e)
@@ -508,6 +548,7 @@ def sync_once(creds: dict, include_history: bool = True, full: bool = False) -> 
             raise err from e
     if include_history:
         sync_outcomes(creds, settings)
+        refresh_plan(creds)
         if everything:
             _save_sent(creds, settings, hashes, time.time())
         else:

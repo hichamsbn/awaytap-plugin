@@ -3,6 +3,8 @@
 Start a session:
   awaytap claude [args…]       start Claude Code through Awaytap (with state tracking)
   awaytap codex [args…]        start Codex through Awaytap
+  awaytap gemini [args…]       start Gemini CLI through Awaytap (beta: reads its screen)
+  awaytap aider [args…]        start Aider through Awaytap (beta: reads its screen)
   awaytap run -- CMD [args…]   start any tool through Awaytap
   awaytap try                  practice for one minute with a fake agent (nothing runs)
 
@@ -24,7 +26,7 @@ Look:
   awaytap messages run         keep the iMessage bridge running (also: status, test, disable)
 
 Account (optional, metadata only):
-  awaytap link                 connect this Mac to your account (opens the dashboard, one click)
+  awaytap connect              connect this Mac to your account (opens the dashboard, one click)
   awaytap sync [--watch]       send history and live state
   awaytap unlink               delete the local key
   awaytap privacy              private projects: exclude from sync or hide names
@@ -114,6 +116,16 @@ def codex_argv(user_args) -> list:
     """`codex` + hooks Awaytap pour cette session seulement (-c, rien de global)."""
     hook_cmd = f'"{sys.executable}" -m awaytap hook'
     return [find_codex(), *hook.codex_overrides(hook_cmd), *user_args]
+
+
+def find_screen_tool(name: str) -> str:
+    """Gemini CLI, Aider : le programme, ou comment l'installer (screen.py)."""
+    from . import screen
+    prof = screen.profile(name)
+    found = os.environ.get(f"AWAYTAP_{name.upper()}_BIN") or shutil.which(prof.binary)
+    if not found:
+        sys.exit(f"awaytap: {prof.label} not found. Install it: {prof.install}")
+    return found
 
 
 def _describe(m: dict) -> str:
@@ -484,7 +496,7 @@ def cmd_send(text: str, session, submit: bool) -> int:
 
 def cmd_action(name: str, session) -> int:
     try:
-        r = inject.action(name, session_id=session)
+        r = inject.action(name, session_id=session, via="cli")
     except inject.InjectError as e:
         return _fail(e)
     target = f" ({r['target']})" if r.get("target") else ""
@@ -594,16 +606,22 @@ def cmd_pro(action: str) -> int:
             return _fail(e)
         print(f"Awaytap Pro trial started: {st['days_left']} days. Open the app with `awaytap app`.")
         return 0
+    from . import cloud
+    creds = cloud.load_credentials()
+    if creds:
+        cloud.refresh_plan(creds, force=True)  # un mois gagné par parrainage compte tout de suite
     st = plan.status()
-    label = {"pro": "Awaytap Pro", "trial": f"Pro trial, {st['days_left']} day(s) left", "free": "Free"}[st["plan"]]
+    label = {"pro": "Awaytap Pro" + (f", {st['days_left']} day(s) left" if st.get("days_left") else ""),
+             "trial": f"Pro trial, {st['days_left']} day(s) left", "free": "Free"}[st["plan"]]
     print(f"Plan: {label}")
     if st["plan"] != "pro":
-        print(f"\nAwaytap Pro: {plan.PRICE_MONTHLY}/month, or {plan.PRICE_YEARLY_MONTHLY}/month billed yearly")
+        print("\nAwaytap Pro adds:")
         for f in plan.PRO_FEATURES:
             print(f"  · {f}")
         if not st["trial_used"]:
             print("\nTry it free for 14 days: awaytap pro trial")
-        print(f"Upgrade: {plan.UPGRADE_URL}")
+    print("\nInvite a developer: you both get a month of Pro when they connect their Mac.")
+    print(f"Your invite link: {plan.UPGRADE_URL}" + ("" if creds else "  (connect this Mac first: awaytap connect)"))
     return 0
 
 
@@ -1006,6 +1024,9 @@ def cmd_doctor() -> int:
         line(False, "Claude Code", str(e))
     codex = os.environ.get("AWAYTAP_CODEX_BIN") or shutil.which("codex")
     print(f"{'✓' if codex else '·'} {'Codex':<16} {codex or 'not installed (optional)'}")
+    for name, label in (("gemini", "Gemini CLI"), ("aider", "Aider")):
+        found = os.environ.get(f"AWAYTAP_{name.upper()}_BIN") or shutil.which(name)
+        print(f"{'✓' if found else '·'} {label:<16} {found or 'not installed (optional, beta)'}")
     s = transcribe.status()
     line(bool(s["whisper"]), "whisper-cli", s["whisper"] or s.get("whisper_error", ""))
     line(bool(s["model"]), "Whisper model", s["model"] or s.get("model_error", ""))
@@ -1087,6 +1108,8 @@ def main(argv=None) -> int:
         return launcher.run(claude_argv(argv[1:]), tool="claude")
     if argv and argv[0] == "codex":
         return launcher.run(codex_argv(argv[1:]), tool="codex")
+    if argv and argv[0] in ("gemini", "aider"):
+        return launcher.run([find_screen_tool(argv[0]), *argv[1:]], tool=argv[0])
     if argv and argv[0] == "run":
         rest = argv[1:]
         if rest and rest[0] == "--":

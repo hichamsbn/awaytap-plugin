@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import autopilot, away, loops, night, onboarding, outcomes, plan, quiet, registry, resume, value
+from . import autopilot, away, explain, loops, screen, night, onboarding, outcomes, plan, quiet, registry, resume, value
 from . import state as st
 
 AGENT_DIR = str(Path(__file__).resolve().parents[1])
@@ -74,7 +74,7 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
     tool_name = tool
     practice = tool == "practice"  # `awaytap try` : hors Autopilot (ni règles, ni statistiques)
     session_id = session_id or new_session_id()
-    if tool in ("claude", "codex"):
+    if tool in ("claude", "codex", "gemini", "aider"):
         try:
             onboarding.mark("agent")  # premiers pas de l'app : l'agent passe bien par Awaytap
         except OSError:
@@ -82,8 +82,7 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
     sock_path = str(registry.socket_path(session_id))
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(sock_path)
-    os.chmod(sock_path, 0o600)
+    registry.bind_private(server, sock_path)
     server.listen(4)
     server.setblocking(False)
 
@@ -135,6 +134,9 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
             pass
     registry.write(meta)
 
+    prof = screen.profile(tool)
+    watcher = screen.Watcher(prof) if prof else None  # Gemini CLI, Aider : leur écran, pas de hooks
+
     clients: Dict[socket.socket, bytes] = {}
     pending: List[Tuple[float, bytes]] = []  # (heure d'envoi, octets à taper)
     stdin_open = True
@@ -161,7 +163,10 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
             resume.notify("Awaytap: budget reached", f"{project}: {reason}. The queue and loops are paused.")
             end_night(stopped=True, reason=reason)
             return
+        nonlocal turn_open
         text = meta["queue"].pop(0)
+        if watcher is not None:
+            turn_open, watcher.idle = True, False
         if meta.get("night"):
             night.note(meta["night"], "sent")
             meta["night_sent"] = meta.get("night_sent", 0) + 1
@@ -313,6 +318,8 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
             last_touch = now
 
     def set_state(new_state: str, pending_action: Optional[str] = None) -> None:
+        if new_state != st.PERMISSION:
+            meta.pop("explain", None)  # « Explique avant d'approuver » : seulement pendant la demande
         if new_state != meta["state"] or pending_action != meta["pending"]:
             meta["state"], meta["pending"] = new_state, pending_action
             meta["state_since"] = time.time()
@@ -327,6 +334,11 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
             count("refused")
             raise ValueError(err)
         count("sent")
+        if watcher is not None and req.get("submit", True):
+            nonlocal turn_open
+            turn_open = True
+            watcher.idle = False
+            set_state(st.WORKING)
         now = time.monotonic()
         pending.append((now, text.encode()))
         if req.get("submit", True):
@@ -359,7 +371,10 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
         else:
             # Secours : la boîte est affichée, on tape la touche correspondante.
             via = "keys"
-            pending.append((time.monotonic(), st.ACTION_KEYS[action]))
+            keys = prof.keys[action] if prof else st.ACTION_KEYS[action]
+            pending.append((time.monotonic(), keys))
+            if watcher is not None:
+                watcher.answered(time.monotonic())
         set_state(st.ACTION_NEXT[action])
         registry.touch(meta)
         return {"ok": True, "session": session_id, "action": action, "target": acted_on, "via": via}
@@ -398,6 +413,7 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
                     pass
                 set_state(st.WORKING)
                 return {"ok": True, "decision": "allow"}
+            meta["explain"] = explain.explain(tool, detail)  # une ligne et un risque, pour le poignet
             open_request = {"ts": time.time(), "project": project, "tool": tool or "?",
                             "detail": autopilot.normalize(detail or req.get("summary") or ""), "agent": tool_name}
         new_state, pending_action = st.apply_event(meta["state"], req)
@@ -423,6 +439,48 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
             registry.write(meta)
             return None
         return {"ok": True, "decision": None}
+
+    def on_screen(ev: screen.Event) -> None:
+        """Ce que l'écran de Gemini CLI ou d'Aider vient de montrer (screen.py)."""
+        nonlocal open_request, turn_open
+        if ev.kind == "permission":
+            if practice:
+                return
+            rule = None
+            if plan.pro_active():
+                try:
+                    rule = autopilot.find_rule(ev.tool, "", project)
+                except OSError:
+                    rule = None
+            if rule is not None:
+                try:
+                    autopilot.record({"ts": time.time(), "project": project, "tool": ev.tool, "detail": "",
+                                      "outcome": "auto", "via": "autopilot", "wait_s": 0, "rule": rule.get("id"),
+                                      "agent": tool_name})
+                except OSError:
+                    pass
+                pending.append((time.monotonic(), prof.keys["approve"]))
+                watcher.answered(time.monotonic())
+                set_state(st.WORKING)
+                return
+            meta["explain"] = explain.explain(ev.tool, "")
+            open_request = {"ts": time.time(), "project": project, "tool": ev.tool, "detail": "", "agent": tool_name}
+            set_state(st.PERMISSION, f"{ev.tool} · {ev.question}")
+        elif ev.kind == "idle":
+            if meta["state"] == st.PERMISSION:
+                return
+            if turn_open:
+                turn_open = False
+                count("done")
+            set_state(st.IDLE)
+            if meta["queue"]:
+                queue_due[:] = [time.monotonic() + QUEUE_DELAY_S]
+            elif meta.get("night") and not meta["queue"]:
+                end_night()
+        elif ev.kind == "working":
+            if open_request is not None:
+                log_request("approve", "terminal")
+            set_state(st.WORKING)
 
     handlers = {"inject": handle_inject, "action": handle_action, "event": handle_event, "queue": handle_queue,
                 "status": lambda req: {"ok": True, **meta}}
@@ -470,6 +528,8 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
             left = planner.seconds_left()
             if left is not None:
                 timeout = left if timeout is None else min(timeout, left)
+            if watcher is not None and meta["state"] in (st.WORKING, st.STARTING):
+                timeout = 1.0 if timeout is None else min(timeout, 1.0)  # Gemini CLI : écran immobile = en attente
             watched = [master, server, *clients]
             if stdin_open:
                 watched.append(stdin_fd)
@@ -483,6 +543,8 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
                 if not data:
                     break
                 _write_all(stdout_fd, data)
+                if watcher is not None and (ev := watcher.feed(data, time.monotonic())) is not None:
+                    on_screen(ev)
 
             if stdin_open and stdin_fd in readable:
                 data = os.read(stdin_fd, 65536)
@@ -500,6 +562,13 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
                         set_state(st.WORKING)
                         continue
                     _write_all(master, data)
+                    if watcher is not None:
+                        if meta["state"] == st.PERMISSION:
+                            watcher.answered(time.monotonic())
+                        elif b"\r" in data and meta["state"] == st.IDLE:
+                            turn_open = True  # tu viens d'envoyer un prompt : l'agent travaille
+                            set_state(st.WORKING)
+                            watcher.idle = False
                     if meta["state"] == st.PERMISSION:
                         log_request("approve" if data[:1] in (b"\r", b"1", b"2") else "deny", "terminal")
                         # Tu réponds toi-même au clavier : le bracelet ne doit plus
@@ -526,6 +595,8 @@ def run(argv: List[str], tool: str = "custom", session_id: Optional[str] = None)
                 else:
                     clients[conn] = buf
 
+            if watcher is not None and (ev := watcher.tick(time.monotonic())) is not None:
+                on_screen(ev)
             if queue_due and time.monotonic() >= queue_due[0]:
                 queue_due.clear()
                 send_next()

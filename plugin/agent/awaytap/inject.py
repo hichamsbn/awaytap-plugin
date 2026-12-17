@@ -44,9 +44,10 @@ def send(text: str, session_id: Optional[str] = None, submit: bool = True) -> di
     return request({"type": "inject", "text": text, "submit": submit}, session_id)
 
 
-def action(name: str, session_id: Optional[str] = None) -> dict:
-    """approve / deny / stop — refusé par la session si son état ne le permet pas."""
-    return request({"type": "action", "action": name}, session_id)
+def action(name: str, session_id: Optional[str] = None, via: str = "awaytap") -> dict:
+    """approve / deny / stop — refusé par la session si son état ne le permet pas.
+    `via` : d'où vient la réponse (watch, relay, imessage…), pour compter celles données loin du clavier."""
+    return request({"type": "action", "action": name, "via": via}, session_id)
 
 
 def status(session_id: Optional[str] = None) -> dict:
